@@ -99,6 +99,13 @@ def inspect_objects(root, objects):
         identity = run_git(root, "rev-parse", revision + ":" + name).strip()
         if identity in inspected:
             continue
+        # A submodule entry (gitlink) points at a commit in another repository, which
+        # is not in this object store; its own repository runs its own checks.
+        entry = (run_git(root, "ls-tree", "-z", revision, "--", name) if revision
+                 else run_git(root, "ls-files", "-s", "-z", "--", name))
+        if entry.startswith(b"160000 "):
+            inspected.add(identity)
+            continue
         inspected.add(identity)
         data = run_git(root, "cat-file", "blob", identity.decode("ascii"))
         if any(value in data for value in secrets):

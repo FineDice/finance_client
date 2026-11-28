@@ -156,6 +156,16 @@ class SecretHooksTest(unittest.TestCase):
         self.assert_blocked(result, value)
         self.assertEqual(before, command(remote, "git", "rev-parse", "refs/heads/master").stdout)
 
+    def test_first_push_with_submodule_entry_in_history(self):
+        # finance_client once had sbi_util as a submodule; its commit is not in this repository.
+        self.new_remote()
+        gitlink = "160000,%s,vendored_util" % ("ab" * 20)
+        self.assertEqual(self.git("update-index", "--add", "--cacheinfo", gitlink).returncode, 0)
+        self.assertEqual(self.git("-c", "core.hooksPath=disabled-fixture-hooks", "commit", "-m", "Old submodule").returncode, 0)
+        result = self.git("push", "fixture", "master")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Secret check passed", result.stdout + result.stderr)
+
     def test_normal_push(self):
         self.new_remote()
         self.write_stage("ordinary.txt", "no credentials\n")
