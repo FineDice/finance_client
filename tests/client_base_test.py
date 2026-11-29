@@ -1,6 +1,7 @@
 import os
 import random
 import sys
+import tempfile
 import time
 import unittest
 
@@ -17,6 +18,8 @@ except ImportError:
 import finance_client.frames as Frame
 from finance_client import ORDER_TYPE, db
 from finance_client.client_base import ClientBase
+
+OHLC_COLUMNS = ["Open", "High", "Low", "Close"]
 
 
 class TestClient(ClientBase):
@@ -39,15 +42,24 @@ class TestClient(ClientBase):
             storage = db.PositionFileStorage(provider="TestClient", username=None, positions_path=self.storage_file_path)
             self.open_orders = []
             self.positions = []
+        # keep trade logs per client, otherwise daily PnL includes trades of previous tests
+        self._log_dir = tempfile.TemporaryDirectory()
+        log_storage = db.LogCSVStorage(
+            provider,
+            username=storage.username,
+            trade_log_path=os.path.join(self._log_dir.name, "finance_trade_log.csv"),
+            account_history_path=os.path.join(self._log_dir.name, "finance_account_history.csv"),
+        )
         super().__init__(
             free_margin=free_margin,
             provider=provider,
-            ohlc_columns=["Open", "High", "Low", "Close"],
+            ohlc_columns=OHLC_COLUMNS,
             idc_process=indicater_processes,
             pre_process=pre_processes,
             frame=frame,
             do_render=do_render,
             storage=storage,
+            log_storage=log_storage,
         )
         self.data = pd.DataFrame.from_dict(
             {
@@ -500,17 +512,73 @@ class TestBaseClient(unittest.TestCase):
             os.remove(default_positions_path)
 
 
+class _StepIndexClient(TestClient):
+    """TestClient with auto_step_index, recording the value seen while data is fetched."""
+
+    def __init__(self, fail=False):
+        super().__init__()
+        self.auto_step_index = True
+        self.fail = fail
+        self.seen_auto_step_index = []
+
+    def _get_ohlc_from_client(self, *args, **kwargs):
+        self.seen_auto_step_index.append(self.auto_step_index)
+        if self.fail:
+            raise RuntimeError("data source unavailable")
+        return super()._get_ohlc_from_client(*args, **kwargs)
+
+
+class TestGetOhlc(unittest.TestCase):
+    """Tests for disable_step and for the training data path (a list of indices) of get_ohlc."""
+
+    def test_disable_step_without_auto_step_index(self):
+        """Clients which don't have their own step index (e.g. MT5Client) must accept disable_step."""
+        client = TestClient()
+        ohlc = client.get_ohlc(length=10, disable_step=True)
+        self.assertEqual(len(ohlc), 10)
+
+    def test_disable_step_is_temporary(self):
+        for index in (None, [100, 200]):
+            for fail in (False, True):
+                with self.subTest(index=index, fail=fail):
+                    client = _StepIndexClient(fail=fail)
+                    client.get_ohlc(length=10, index=index, disable_step=True)
+                    self.assertTrue(client.seen_auto_step_index)
+                    self.assertFalse(any(client.seen_auto_step_index))
+                    self.assertTrue(client.auto_step_index)
+
+    def test_training_data(self):
+        client = TestClient()
+        data = client.get_ohlc(length=10, index=[100, 200])
+        self.assertIsInstance(data, np.ndarray)
+        self.assertEqual(data.shape, (2, 10, 4))
+        np.testing.assert_array_equal(data[0], client.data.iloc[90:100].values)
+        np.testing.assert_array_equal(data[1], client.data.iloc[190:200].values)
+
+    def test_training_data_with_indicater_process(self):
+        rsi = finance_client.fprocess.RSIProcess(ohlc_column_name=OHLC_COLUMNS)
+        client = TestClient(indicater_processes=[rsi])
+        data = client.get_ohlc(length=10, index=[100, 200])
+        self.assertIsInstance(data, np.ndarray)
+        self.assertEqual(data.shape, (2, 10, 4 + len(rsi.columns)))
+
+    def test_training_data_failure_returns_empty_dataframe(self):
+        client = _StepIndexClient(fail=True)
+        data = client.get_ohlc(length=10, index=[100, 200])
+        self.assertIsInstance(data, pd.DataFrame)
+        self.assertTrue(data.empty)
+
+
 class TestRiskOptionIntegration(unittest.TestCase):
     """Tests for risk_option integration in open_trade and smart_order."""
 
     def _make_client(self):
         return TestClient(free_margin=1_000_000)
 
-    def _make_atr_risk(self, atr_value=50.0):
+    def _make_atr_risk(self, atr_multiplier=2.0):
         from finance_client.risk_manager.risk_options.atr import ATRRisk
-        risk = ATRRisk(percent=1.0, atr_multiplier=2.0, rr_ratio=2.0)
-        risk.atr_value = atr_value
-        return risk
+
+        return ATRRisk(percent=1.0, atr_multiplier=atr_multiplier, rr_ratio=2.0, ohlc_columns=OHLC_COLUMNS)
 
     # --- open_trade ---
 
@@ -580,8 +648,8 @@ class TestRiskOptionIntegration(unittest.TestCase):
 
     def test_smart_order_temporary_overrides_self_risk_option(self):
         """The risk_option arg should take priority over self.risk_option for that trade."""
-        default_risk = self._make_atr_risk(atr_value=50.0)
-        temp_risk = self._make_atr_risk(atr_value=1.0)
+        default_risk = self._make_atr_risk(atr_multiplier=2.0)
+        temp_risk = self._make_atr_risk(atr_multiplier=1.0)
         client = self._make_client()
         client.risk_option = default_risk
         client.smart_order(is_buy=True, symbol="USDJPY", risk_option=temp_risk)
@@ -606,8 +674,7 @@ class TestRiskOptionIntegration(unittest.TestCase):
                 received["ohlc_df"] = ohlc_df
                 return super().calculate(context, ohlc_df=ohlc_df)
 
-        risk = _CapturingRisk(percent=1.0, atr_multiplier=2.0, rr_ratio=2.0)
-        risk.atr_value = 50.0
+        risk = _CapturingRisk(percent=1.0, atr_multiplier=2.0, rr_ratio=2.0, ohlc_columns=OHLC_COLUMNS)
         client = self._make_client()
         client.risk_option = risk
 
@@ -627,8 +694,7 @@ class TestRiskOptionIntegration(unittest.TestCase):
                 received["ohlc_df"] = ohlc_df
                 return super().calculate(context, ohlc_df=ohlc_df)
 
-        risk = _CapturingRisk(percent=1.0, atr_multiplier=2.0, rr_ratio=2.0)
-        risk.atr_value = 50.0
+        risk = _CapturingRisk(percent=1.0, atr_multiplier=2.0, rr_ratio=2.0, ohlc_columns=OHLC_COLUMNS)
         client = self._make_client()
         client.risk_option = risk
 
