@@ -56,6 +56,8 @@ python samples/sbi_screen_survey.py --env-file "C:\path\to\.env"
 | `order_detail` | 注文の詳細、取消の入力画面（確定しない） | 注文があること |
 | `modify_stop` | 逆指値注文の訂正入力画面（確定しない） | 逆指値の注文があること |
 | `modify_oco` | OCO注文の訂正入力画面（確定しない） | OCOの注文があること |
+| `orders_stop` / `orders_oco` | 逆指値・OCO・IFDOCOの注文がある注文照会（条件の行） | その注文があること |
+| `orders_executed` | 約定した注文がある注文照会（約定の行） | 約定した注文があること |
 | `executions` | 約定照会（約定履歴） | 約定の履歴があること |
 
 画面の選択肢は、選んだ状態で表示される入力欄が変わります。選択を切り替えるたびに採取してください。
