@@ -61,9 +61,10 @@ def _plain(price):
 def _check_request(code, quantity, expires_on):
     if not isinstance(code, str) or not re.fullmatch(r"[0-9][0-9A-Z]{3}", code):
         raise OrderFormError("code must be a four character security code")
-    if type(quantity) is not int or quantity <= 0:
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
         raise OrderFormError("quantity must be a positive number of shares")
-    if expires_on is not None and type(expires_on) is not datetime.date:
+    # A datetime is also a date, but its time would be silently ignored.
+    if expires_on is not None and (isinstance(expires_on, datetime.datetime) or not isinstance(expires_on, datetime.date)):
         raise OrderFormError("expires_on must be a date, or None for today only")
 
 

@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import quote
+from uuid import uuid4
 
 from selenium import webdriver
 
@@ -16,7 +17,8 @@ from sbi_util.rpa import STOCK  # noqa: E402
 from sbi_util.selenium_recovery import ActionOutcomeUnknown  # noqa: E402
 
 EXPIRY = datetime.date(2026, 12, 18)
-PASSWORD = "fixture-trade-secret"
+# Typed into the mock form; a new value on every run.
+TYPED_ON_THE_FORM = uuid4().hex
 
 
 def period(radio, select, checked_first=True):
@@ -143,7 +145,7 @@ class OrderFormTests(unittest.TestCase):
     def oco(self, **kwargs):
         arguments = dict(code="1111", quantity=200, take_profit=1300, stop_trigger=900, expires_on=EXPIRY)
         arguments.update(kwargs)
-        return prepare_oco_sell(self.browser, PASSWORD, timeout=2, **arguments)
+        return prepare_oco_sell(self.browser, TYPED_ON_THE_FORM, timeout=2, **arguments)
 
     def state(self):
         return self.browser.execute_script("return [window.confirmClicks || 0, !!window.placed]")
@@ -167,7 +169,7 @@ class OrderFormTests(unittest.TestCase):
         for limit, after in ((None, "成行"), (890, "890円")):
             with self.subTest(limit=limit):
                 self.load()
-                result = prepare_stop_sell(self.browser, PASSWORD, "1111", 100, 900, limit_price=limit, expires_on=EXPIRY, timeout=2)
+                result = prepare_stop_sell(self.browser, TYPED_ON_THE_FORM, "1111", 100, 900, limit_price=limit, expires_on=EXPIRY, timeout=2)
                 self.assertEqual(result.rows["条件"], f"現在値が900円以下になった時点で{after}で執行")
                 self.assertEqual(self.state(), [1, False])
 
@@ -175,7 +177,7 @@ class OrderFormTests(unittest.TestCase):
         for limit, first in ((1000, "1000円"), (None, "成行")):
             with self.subTest(limit=limit):
                 self.load_buy()
-                result = prepare_buy_ifdoco(self.browser, PASSWORD, "1111", 100, take_profit=1300, stop_trigger=900,
+                result = prepare_buy_ifdoco(self.browser, TYPED_ON_THE_FORM, "1111", 100, take_profit=1300, stop_trigger=900,
                                             limit_price=limit, expires_on=EXPIRY, timeout=2)
                 self.assertEqual(result.rows["IFD1/価格"], first)
                 self.assertEqual(result.rows["預り区分"], "特定預り")
@@ -203,7 +205,9 @@ class OrderFormTests(unittest.TestCase):
         for name, arguments in (("not a multiple of the unit", {"quantity": 150}), ("zero", {"quantity": 0}),
                                 ("take profit below stop", {"take_profit": 800}), ("negative price", {"stop_trigger": -1}),
                                 ("date not offered", {"expires_on": datetime.date(2027, 1, 5)}), ("bad code", {"code": "11"}),
-                                ("fraction of a share", {"quantity": 100.5})):
+                                ("fraction of a share", {"quantity": 100.5}), ("a flag as quantity", {"quantity": True}),
+                                ("a time of day", {"expires_on": datetime.datetime(2026, 12, 18, 9, 0)}),
+                                ("a text date", {"expires_on": "2026-12-18"})):
             with self.subTest(name):
                 self.load()
                 with self.assertRaises(OrderFormError):
@@ -225,7 +229,7 @@ class OrderFormTests(unittest.TestCase):
     def test_the_wrong_side_page_is_not_filled(self):
         self.load_buy()
         with self.assertRaises(OrderFormError):
-            prepare_stop_sell(self.browser, PASSWORD, "1111", 100, 900, timeout=2)
+            prepare_stop_sell(self.browser, TYPED_ON_THE_FORM, "1111", 100, 900, timeout=2)
         self.assertEqual(self.state(), [0, False])
 
     def test_a_confirmation_which_differs_from_the_request_is_an_error(self):
@@ -252,7 +256,7 @@ class OrderFormTests(unittest.TestCase):
 
     def test_real_orders_are_not_implemented_and_the_page_is_untouched(self):
         stock = object.__new__(STOCK)
-        stock.driver, stock.read_only, stock.trading_pass = Mock(), False, PASSWORD
+        stock.driver, stock.read_only, stock.trading_pass = Mock(), False, TYPED_ON_THE_FORM
         for method, arguments in ((stock.place_stop_sell, ("1111", 100, 900)), (stock.place_oco_sell, ("1111", 100, 1300, 900)),
                                   (stock.place_buy_ifdoco, ("1111", 100, 1300, 900))):
             with self.subTest(method=method.__name__), self.assertRaises(NotImplementedError):

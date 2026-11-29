@@ -935,10 +935,8 @@ class STOCK:
 
     def place_buy_ifdoco(self, code: str, quantity: int, take_profit: float, stop_trigger: float, limit_price: float = None,
                          stop_limit: float = None, expires_on=None, *, submit=False):
-        """Prepare a buy with a sell OCO up to the confirmation screen. quantity is in shares. Only submit=False is implemented.
-
-        The returned warnings say when the OCO may not be placed after the buy is executed.
-        """
+        """Prepare a buy with a sell OCO up to the confirmation screen. quantity is in shares. Only submit=False is implemented."""
+        # The returned warnings say when the OCO may not be placed after the buy is executed.
         driver = self._open_order_form(submit)
         self.__check_login()
         if not (self.__open_symbol_page(code) and self.__transit_symbol_page_to_order_page(sbi_enum.buy)):

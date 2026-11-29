@@ -44,4 +44,4 @@ python samples/sbi_order_form_check.py oco --env-file <.envのパス> --code <�
 python -m unittest discover -s tests/offline -p "sbi_order_forms_test.py" -v
 ```
 
-<!-- markdownlint-disable-file MD043 -->
+<!-- markdownlint-disable-file MD013 MD043 -->
