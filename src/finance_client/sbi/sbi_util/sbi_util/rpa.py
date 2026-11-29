@@ -21,6 +21,7 @@ from .selenium_recovery import ActionOutcomeUnknown, HealingDriver, OperationRec
 from .phone_auth import (PhoneAuthenticationRequired, complete_phone_authentication,
                          phone_authentication_pending)
 from .chrome_session import open_chrome
+from .inquiry import InquiryError, read_holdings, read_orders
 
 
 class OrderPreparationError(OperationRecoveryError):
@@ -905,6 +906,22 @@ class STOCK:
         else:
             self.logger.info("No position available")
             return False, None
+
+    def list_holdings(self) -> list:
+        """Return a Holding for each row of the holding list, or raise InquiryError."""
+        if not self.open_position_page():
+            raise InquiryError("Could not open the holding list")
+        return read_holdings(self._reading_driver())
+
+    def list_orders(self) -> list:
+        """Return an Order for each listed order, or raise InquiryError. See inquiry.read_orders for limits."""
+        if not self.open_ordered_position_page():
+            raise InquiryError("Could not open the order inquiry")
+        return read_orders(self._reading_driver())
+
+    def _reading_driver(self):
+        # The inquiry parses strictly by itself; layout recovery must not rewrite what it looks for.
+        return self.driver.raw_driver if isinstance(self.driver, HealingDriver) else self.driver
 
     def get_orders(self) -> list:
         recovery = getattr(self, "read_recovery", None)
