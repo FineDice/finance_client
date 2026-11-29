@@ -13,7 +13,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from . import auth, sbi_enum, utils
+from . import auth, order_forms, sbi_enum, utils
 from .mail import gmail
 from .env import load_sbi_env
 from .read_recovery import ReadRecovery, ReadRecoveryError
@@ -918,6 +918,47 @@ class STOCK:
         if not self.open_ordered_position_page():
             raise InquiryError("Could not open the order inquiry")
         return read_orders(self._reading_driver())
+
+    def place_stop_sell(self, code: str, quantity: int, trigger_price: float, limit_price: float = None, expires_on=None, *,
+                        submit=False):
+        """Prepare a stop sell up to the confirmation screen. quantity is in shares. Only submit=False is implemented."""
+        driver = self._open_order_form(submit)
+        self._open_holding_sell_page(driver, code, quantity)
+        return order_forms.prepare_stop_sell(driver, self.trading_pass, code, quantity, trigger_price, limit_price, expires_on)
+
+    def place_oco_sell(self, code: str, quantity: int, take_profit: float, stop_trigger: float, stop_limit: float = None,
+                       expires_on=None, *, submit=False):
+        """Prepare an OCO sell up to the confirmation screen. quantity is in shares. Only submit=False is implemented."""
+        driver = self._open_order_form(submit)
+        self._open_holding_sell_page(driver, code, quantity)
+        return order_forms.prepare_oco_sell(driver, self.trading_pass, code, quantity, take_profit, stop_trigger, stop_limit, expires_on)
+
+    def place_buy_ifdoco(self, code: str, quantity: int, take_profit: float, stop_trigger: float, limit_price: float = None,
+                         stop_limit: float = None, expires_on=None, *, submit=False):
+        """Prepare a buy with a sell OCO up to the confirmation screen. quantity is in shares. Only submit=False is implemented.
+
+        The returned warnings say when the OCO may not be placed after the buy is executed.
+        """
+        driver = self._open_order_form(submit)
+        self.__check_login()
+        if not (self.__open_symbol_page(code) and self.__transit_symbol_page_to_order_page(sbi_enum.buy)):
+            raise OrderPreparationError("The order page was not reached; no order was submitted")
+        return order_forms.prepare_buy_ifdoco(driver, self.trading_pass, code, quantity, take_profit, stop_trigger, limit_price,
+                                              stop_limit, expires_on)
+
+    def _open_order_form(self, submit):
+        """Refuse what is not allowed before any page is touched, and return the driver which fills the form."""
+        if submit is not False:
+            raise NotImplementedError("Placing stop, OCO and IFDOCO orders is not implemented; use submit=False")
+        self._require_trading()
+        if phone_authentication_pending(self.driver):
+            raise PhoneAuthenticationRequired("Phone authentication is already pending; no order was prepared")
+        return self._reading_driver()
+
+    def _open_holding_sell_page(self, driver, code, quantity):
+        if not self.open_position_page():
+            raise OrderPreparationError("The holding list was not reached; no order was submitted")
+        order_forms.open_sell_page(driver, code, quantity)
 
     def _reading_driver(self):
         # The inquiry parses strictly by itself; layout recovery must not rewrite what it looks for.
