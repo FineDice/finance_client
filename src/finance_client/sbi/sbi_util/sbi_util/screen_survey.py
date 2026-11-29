@@ -1,9 +1,8 @@
-"""Record the structure of an SBI screen without account data, for building order and inquiry operations.
+"""Record the structure of an SBI screen without account data, for building order and inquiry operations."""
 
-This module only reads the page which is already shown: it never navigates, clicks or types.
-Text is kept only when it is made of the order vocabulary below. Every other text, all digits,
-entered values, links and event handlers are dropped.
-"""
+# This module only reads the page which is already shown: it never navigates, clicks or types.
+# Text is kept only when it is made of the order vocabulary below. Every other text, all digits,
+# entered values, links and event handlers are dropped.
 
 import re
 import unicodedata

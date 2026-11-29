@@ -57,3 +57,5 @@ python samples/sbi_screen_survey.py --env-file "C:\path\to\.env"
 
 画面の選択肢は、選んだ状態で表示される入力欄が変わります。選択を切り替えるたびに採取してください。
 条件を満たさない画面は飛ばして構いません。どれを採取できなかったかを教えてください。
+
+<!-- markdownlint-disable-file MD043 -->

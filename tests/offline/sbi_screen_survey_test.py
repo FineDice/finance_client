@@ -50,6 +50,7 @@ class FixtureDriver:
     """Offers only what a read needs; clicks, typing and navigation are not available."""
 
     def __init__(self, browser, url="https://site.sbisec.co.jp/offline-fixture"):
+        """Show the fixture page of the browser as if it came from the given URL."""
         self.browser, self.current_url = browser, url
 
     def execute_script(self, script, *args):
