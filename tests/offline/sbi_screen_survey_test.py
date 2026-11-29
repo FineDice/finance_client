@@ -18,7 +18,8 @@ from sbi_util.screen_survey import ScreenSurveyError, capture, sanitize_text  # 
 import sbi_screen_survey  # noqa: E402
 
 PRIVATE = ("山田", "太郎", "トヨタ", "日本取引所", "ソニー", "7203", "6758", "1234567", "987,654", "987654", "2468",
-           "secret", "sessionvalue", "private", "キオクシア", "285A", "130A")
+           "secret", "sessionvalue", "private", "キオクシア", "285A", "130A",
+           "taro-yamada", "AbCdEf", "user_id")
 
 PAGE = """
 <h1>注文入力</h1>
@@ -34,8 +35,10 @@ PAGE = """
 <input name="input_quantity" value="987654">
 <input type="password" id="pwd3" value="secret-password">
 <textarea>private memo</textarea>
-<label for="oco">OCO1（指値）</label><input type="radio" id="oco" name="order_type" value="oco" checked>
-<label>逆指値</label><input type="radio" name="order_type" value="stop">
+<label for="oco">OCO1（指値）</label><input type="radio" id="oco" name="order_type" value="F" checked>
+<label>逆指値</label><input type="radio" name="order_type" value="sp_deposit">
+<input type="radio" name="owner" value="taro-yamada"><button value="secret-token">取消</button>
+<select name="plan"><option value="AbCdEf">特定</option><option value="user_id">一般</option></select>
 <select name="limit_day"><option value="20261215">12/15(火)</option></select>
 <input type="submit" id="confirm" value="注文確認画面へ">
 <img alt="取消" src="https://site.sbisec.co.jp/private.png">
@@ -98,7 +101,7 @@ class CaptureTests(unittest.TestCase):
             with self.subTest(private=value):
                 self.assertNotIn(value, recorded)
         for value in ("注文入力", "注文番号", "約定単価", "OCO1(指値)", "逆指値", "期間指定", "執行条件", "注文確認画面へ",
-                      "input_quantity", "pwd3", "order_type", '"value": "oco"', '"value": "stop"', '"checked": true',
+                      "input_quantity", "pwd3", "order_type", '"value": "F"', '"value": "sp_deposit"', '"value": "[value]"', '"checked": true',
                       '"hidden": true', "取消"):
             with self.subTest(public=value):
                 self.assertIn(value, recorded)

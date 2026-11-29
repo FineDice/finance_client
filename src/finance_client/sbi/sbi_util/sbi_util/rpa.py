@@ -257,6 +257,7 @@ class STOCK:
             market (bool, optional): Option to order with market price. Defaults to False.
             price (float, optional): Price to order. Defaults to None.
             submit (bool): False verifies the filled form and stops before clicking submit.
+                The "skip confirmation" box is unticked before returning.
 
         Returns:
             bool: suc or not
@@ -320,34 +321,38 @@ class STOCK:
 
             omit_cbox = "shouryaku"
             omit_cb_ele = self.driver.find_element(By.ID, omit_cbox)
-            if not omit_cb_ele.is_selected():
-                omit_cb_ele.click()
-            self.logger.debug("enabled omit option")
+            try:
+                if not omit_cb_ele.is_selected():
+                    omit_cb_ele.click()
+                self.logger.debug("enabled omit option")
 
-            order_wo_conf = "botton2"
-            order_btn_ele = self.driver.find_elements(By.ID, order_wo_conf)
-            if not submit:
-                if len(order_btn_ele) != 1:
-                    raise OperationRecoveryError("Preparation requires one unambiguous submission button")
-                def same_number(element, expected):
-                    try:
-                        return Decimal(str(element.get_property("value")).replace(",", "")) == Decimal(str(expected))
-                    except InvalidOperation:
-                        return False
-                quantity = self.driver.find_element(By.NAME, "input_quantity")
-                password_field = self.driver.find_element(By.ID, pwd3_input)
-                if not same_number(quantity, volume * order_unit) or password_field.get_property("value") != password:
-                    raise OperationRecoveryError("Prepared quantity or password did not retain the supplied value")
-                if market or price is None:
-                    price_verified = self.driver.find_element(By.ID, "nariyuki").is_selected()
-                else:
-                    price_verified = same_number(self.driver.find_element(By.NAME, "input_price"), price)
-                if not price_verified or not self.driver.find_element(By.ID, omit_cbox).is_selected():
-                    raise OperationRecoveryError("Prepared price or confirmation setting was not verified")
-                WebDriverWait(self.driver, 10).until(
-                    lambda _: order_btn_ele[0].is_displayed() and order_btn_ele[0].is_enabled())
-                # This branch never dispatches the final click or changes the outcome latch.
-                return True, None
+                order_wo_conf = "botton2"
+                order_btn_ele = self.driver.find_elements(By.ID, order_wo_conf)
+                if not submit:
+                    if len(order_btn_ele) != 1:
+                        raise OperationRecoveryError("Preparation requires one unambiguous submission button")
+                    def same_number(element, expected):
+                        try:
+                            return Decimal(str(element.get_property("value")).replace(",", "")) == Decimal(str(expected))
+                        except InvalidOperation:
+                            return False
+                    quantity = self.driver.find_element(By.NAME, "input_quantity")
+                    password_field = self.driver.find_element(By.ID, pwd3_input)
+                    if not same_number(quantity, volume * order_unit) or password_field.get_property("value") != password:
+                        raise OperationRecoveryError("Prepared quantity or password did not retain the supplied value")
+                    if market or price is None:
+                        price_verified = self.driver.find_element(By.ID, "nariyuki").is_selected()
+                    else:
+                        price_verified = same_number(self.driver.find_element(By.NAME, "input_price"), price)
+                    if not price_verified or not self.driver.find_element(By.ID, omit_cbox).is_selected():
+                        raise OperationRecoveryError("Prepared price or confirmation setting was not verified")
+                    WebDriverWait(self.driver, 10).until(
+                        lambda _: order_btn_ele[0].is_displayed() and order_btn_ele[0].is_enabled())
+                    # This branch never dispatches the final click or changes the outcome latch.
+                    return True, None
+            finally:
+                if not submit:
+                    self._disable_confirmation_skip(omit_cb_ele)
             if isinstance(self.driver, HealingDriver):
                 if len(order_btn_ele) != 1:
                     raise OperationRecoveryError("Order submission requires one unambiguous button")
@@ -388,6 +393,19 @@ class STOCK:
             error_txt = "can't find unit text"
             self.logger.error(f"failed to order: {error_txt}")
             return False, error_txt
+
+    def _disable_confirmation_skip(self, checkbox):
+        """Leave a prepared form so that a later click on it cannot place an order without confirmation."""
+        failure = None
+        try:
+            if checkbox.is_selected():
+                checkbox.click()
+            if not checkbox.is_selected():
+                return
+        except Exception as error:
+            failure = error
+        raise OrderPreparationError(
+            "Confirmation skip could not be turned off; do not press the order button on this page") from failure
 
     # Need to add try catch to avoid an error when handlers are called on different pages
     def __trade_page_handler(self, index: sbi_enum.TRADE_HEADER):

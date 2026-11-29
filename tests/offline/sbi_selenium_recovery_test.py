@@ -525,6 +525,7 @@ class SeleniumRecoveryTests(unittest.TestCase):
         self.assertEqual(stock.filling_order_page(2, "fixture-trade-secret", price=123, submit=False), (True, None))
         self.assertEqual(self.driver.find_element(By.NAME, "input_quantity").get_property("value"), "200")
         self.assertFalse(self.browser.execute_script("return !!window.submitted"))
+        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, "[type=checkbox]").is_selected())
         self.assertFalse(getattr(stock, "_pending_trade_outcome", False))
 
     def test_sell_prepare_only_fills_form_without_final_click(self):
@@ -541,6 +542,7 @@ class SeleniumRecoveryTests(unittest.TestCase):
         self.assertEqual(stock.sell_to_close_buy_order("1111", 2, order_price=123, submit=False), (True, None))
         self.assertEqual(self.driver.find_element(By.NAME, "input_quantity").get_property("value"), "200")
         self.assertFalse(self.browser.execute_script("return !!window.submitted"))
+        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, "[type=checkbox]").is_selected())
         self.assertFalse(getattr(stock, "_pending_trade_outcome", False))
 
     def test_prepare_only_rejects_rewritten_values_without_final_click(self):
@@ -553,6 +555,25 @@ class SeleniumRecoveryTests(unittest.TestCase):
         with self.assertRaises(OperationRecoveryError):
             stock.filling_order_page(2, "fixture-trade-secret", price=123, submit=False)
         self.assertFalse(self.browser.execute_script("return !!window.submitted"))
+        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, "[type=checkbox]").is_selected())
+
+    def test_prepare_only_turns_off_a_preselected_confirmation_skip(self):
+        self.load("<p>売買単位：100</p><label>注文数量<input></label><label>指値<input></label>"
+                  "<label>取引パスワード<input type='password'></label>"
+                  "<label>確認画面を省略<input type='checkbox' checked></label><button>発注</button>")
+        stock = self.stock()
+        stock._check_device_verification = Mock(return_value=False)
+        self.assertEqual(stock.filling_order_page(1, "fixture-trade-secret", price=123, submit=False), (True, None))
+        self.assertFalse(self.driver.find_element(By.CSS_SELECTOR, "[type=checkbox]").is_selected())
+
+    def test_prepare_only_fails_if_confirmation_skip_stays_selected(self):
+        self.load("<p>売買単位：100</p><label>注文数量<input></label><label>指値<input></label>"
+                  "<label>取引パスワード<input type='password'></label>"
+                  "<label>確認画面を省略<input type='checkbox' onclick='this.checked=true'></label><button>発注</button>")
+        stock = self.stock()
+        stock._check_device_verification = Mock(return_value=False)
+        with self.assertRaisesRegex(OperationRecoveryError, "Confirmation skip"):
+            stock.filling_order_page(1, "fixture-trade-secret", price=123, submit=False)
 
     def test_submission_result_handles_public_receipt_titles_and_table_text(self):
         for kind, html in (("order", "<table><tr><td><b>注文受付（現物買）</b></td></tr></table>"),

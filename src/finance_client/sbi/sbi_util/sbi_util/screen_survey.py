@@ -8,6 +8,8 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
+from . import order_type
+
 # Words of order forms and inquiry tables. Add a word here when a public label is redacted.
 VOCABULARY = (
     "注文", "発注", "指値", "逆指値", "成行", "不成", "引成", "寄成", "引指", "寄指", "寄付", "大引", "執行条件", "条件", "参照価格",
@@ -29,6 +31,10 @@ _WORDS = sorted(VOCABULARY, key=len, reverse=True)
 _HONORIFIC = re.compile(r"様|さん|殿|氏名|名義")
 _MAX_TEXT = 60
 _MAX_NODES = 15000
+
+# The only ASCII form values which are recorded, besides numbers of up to two digits.
+_FORM_CODES = frozenset(order_type.PendingOrderConditions + order_type.PERIODS
+                        + [order_type.GNERAL_DEPOSIT, order_type.TOKUTEI_DEPOSIT, "on"])
 
 _VALUE_TYPES = ("radio", "checkbox", "submit", "button", "reset", "image")
 _STRUCTURE_ATTRIBUTES = ("id", "name", "class", "type", "for", "role")
@@ -121,9 +127,11 @@ def _sanitize_identifier(value):
 
 
 def _sanitize_value(value):
-    """Form codes such as "N" or "oco" are kept; anything else is treated as visible text."""
-    if re.fullmatch(r"[A-Za-z0-9_\-]{0,16}", value):
-        return _mask_codes(value)
+    """Keep only known public form codes and button labels; any other value may identify the account."""
+    if value in _FORM_CODES or re.fullmatch(r"[0-9]{0,2}", value):
+        return value
+    if value.isascii():
+        return "[value]"
     return sanitize_text(value)
 
 
