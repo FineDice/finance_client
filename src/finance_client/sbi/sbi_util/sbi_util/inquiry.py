@@ -159,11 +159,9 @@ def _read_order(first, second):
 
 
 def read_orders(driver, timeout=20):
-    """Return the orders listed on the order inquiry, in the view the screen shows.
-
-    Only orders drawn as two rows are understood. Condition rows (stop, OCO and IFD orders) and
-    execution rows have not been surveyed yet, so such a list raises InquiryError.
-    """
+    """Return the orders listed on the order inquiry, in the view the screen shows (normal orders only)."""
+    # Only orders drawn as two rows are understood. Condition rows (stop, OCO and IFD orders) and
+    # execution rows have not been surveyed yet, so such a list raises InquiryError.
     try:
         tables = _wait_for_list(driver, "orders", "table.seeds-complex-table", timeout)
         if not tables:
