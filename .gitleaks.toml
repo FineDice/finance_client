@@ -1,0 +1,16 @@
+title = "Finance repository secret checks"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "finance-credential-literal"
+description = "A finance login/password or exchange credential is hardcoded"
+regex = '''(?i)\b(?:sbi_id|sbi_password|sbi_trade_password|mt5_password|cc_access_id|cc_access_secret)\b["']?\s*[:=]\s*["']([^'"\r\n]{4,})["']'''
+secretGroup = 1
+keywords = ["sbi_id", "sbi_password", "sbi_trade_password", "mt5_password", "cc_access_id", "cc_access_secret"]
+
+[[rules.allowlists]]
+description = "Only explicit dummy values in example templates/fixtures"
+regexTarget = "secret"
+regexes = ['''^(?:your_id|your_password|your_trade_pass|fixture(?:[-_].*)?)$''']
