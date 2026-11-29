@@ -315,8 +315,9 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
         form.period(expires_on)
         rows = form.to_confirmation(password, "現物売")
         _verify_common(rows, code, "現物売", quantity, expires_on)
-        if "OCO注文" not in rows.values():
-            raise OrderFormError("The confirmation does not show an OCO order")
+        # As surveyed, the order type is the first row of the table; its label has not been recorded.
+        if next(iter(rows.values()), None) != "OCO注文":
+            raise OrderFormError("The order type row of the confirmation does not show an OCO order")
         if _row(rows, "OCO1(指値)/執行条件") != "指値":
             raise OrderFormError("The confirmation shows another execution condition for the take profit order")
         if _numbers(_row(rows, "OCO1(指値)/価格")) != [profit]:

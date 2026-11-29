@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "samples"))
 
 from finance_client.sbi.sbi_util.sbi_util.env import load_sbi_env  # noqa: E402
-from finance_client.sbi.sbi_util.sbi_util.order_forms import OrderFormError  # noqa: E402
+from finance_client.sbi.sbi_util.sbi_util.order_forms import OrderFormError, UnverifiedConfirmation  # noqa: E402
 from finance_client.sbi.sbi_util.sbi_util.rpa import STOCK  # noqa: E402
 from finance_client.sbi.sbi_util.sbi_util.screen_survey import capture  # noqa: E402
 from sbi_screen_survey import save  # noqa: E402
@@ -54,6 +54,10 @@ def prepare(stock, args, report=print):
         else:
             result = stock.place_buy_ifdoco(args.code, args.quantity, args.take_profit, args.stop, args.price, args.stop_limit,
                                             args.expires, submit=False)
+    except UnverifiedConfirmation:  # a kind of OrderFormError, but the confirmation screen is left open
+        report("確認画面まで進みましたが、内容は照合していません。発注していません。")
+        report("ブラウザーは確認画面のままです。「注文発注」は押さないでください（押すと実際に発注されます）。")
+        return False
     except OrderFormError as error:
         report(f"準備を中止しました（発注していません）: {error}")
         return False

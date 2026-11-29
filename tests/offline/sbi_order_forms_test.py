@@ -93,7 +93,8 @@ document.getElementById('botton1').onclick = () => {
       ['OCO1(指値)/<br>価格', value('oco1_input_price') + ' 円'],
       ['OCO2(逆指値)/<br>条件', '現在値が' + value('oco2_input_trigger_price') + '円以下になった時点で'
         + after('nariyuki_oco', 'oco2_gsn_input_price') + 'に訂正'], ['預り区分', '特定預り'],
-      ['注文種類', 'OCO注文'], ['OCO1(指値)/<br>執行条件', '指値']);
+      ['OCO1(指値)/<br>執行条件', '指値']);
+    rows.unshift(['表示名は未確認', 'OCO注文']);
   } else {
     rows.push(['期間', until('ifoco_selected_limit_in', 'ifoco_limit_in')], ['株数', value('ifdoco_input_quantity') + ' 株'],
       ['IFD1/価格', checked('nariyuki_ifdoco_u') ? '成行' : value('ifoco_input_price') + ' 円'],
@@ -234,13 +235,16 @@ class OrderFormTests(unittest.TestCase):
         self.assertEqual(self.state(), [0, False])
 
     def test_a_confirmation_which_differs_from_the_request_is_an_error(self):
-        for name, change in (("code", "rows[1][1] = '2222'"), ("side", "rows[0][1] = '現物買'"), ("shares", "rows[3][1] = '2000 株'"),
-                             ("take profit", "rows[4][1] = '13000 円'"), ("trigger", "rows[5][1] = rows[5][1].replace('900', '90')"),
-                             ("direction", "rows[5][1] = rows[5][1].replace('以下', '以上')"), ("expiry", "rows[2][1] = '26/12/01'"),
-                             ("account", "rows[6][1] = '一般預り'"), ("missing row", "rows.splice(5, 1)"),
-                             ("order type", "rows[7][1] = '通常注文'"), ("no order type", "rows.splice(7, 1)"),
+        for name, change in (("code", "rows[2][1] = '2222'"), ("side", "rows[1][1] = '現物買'"),
+                             ("shares", "rows[4][1] = '2000 株'"), ("take profit", "rows[5][1] = '13000 円'"),
+                             ("trigger", "rows[6][1] = rows[6][1].replace('900', '90')"),
+                             ("direction", "rows[6][1] = rows[6][1].replace('以下', '以上')"),
+                             ("expiry", "rows[3][1] = '26/12/01'"), ("account", "rows[7][1] = '一般預り'"),
+                             ("missing row", "rows.splice(6, 1)"), ("order type", "rows[0][1] = '通常注文'"),
+                             ("no order type", "rows.splice(0, 1)"),
+                             ("order type only in another row", "rows.splice(0, 1); rows.push(['備考', 'OCO注文'])"),
                              ("execution condition", "rows[8][1] = '不成'"), ("no execution condition", "rows.splice(8, 1)"),
-                             ("conditional stop limit", "rows[5][1] = rows[5][1].replace('成行に', '引成に')")):
+                             ("conditional stop limit", "rows[6][1] = rows[6][1].replace('成行に', '引成に')")):
             with self.subTest(name):
                 self.load(setup=f"window.tamper = rows => {{ {change}; }};")
                 with self.assertRaises(OrderFormError):
@@ -296,6 +300,20 @@ class OrderFormTests(unittest.TestCase):
                 getattr(stock, method).side_effect = RuntimeError("private-page-content")
                 self.assertFalse(sample.prepare(stock, sample.parse(arguments), report=output.append))
                 self.assertNotIn("private", "".join(output))
+
+    def test_the_check_command_says_when_the_confirmation_is_shown_but_unverified(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "samples"))
+        import sbi_order_form_check as sample
+
+        stock = Mock()
+        stock.place_buy_ifdoco.side_effect = sample.UnverifiedConfirmation("cannot be verified")
+        arguments = ["ifdoco", "--code", "1111", "--quantity", "100", "--stop", "900", "--take-profit", "1300"]
+        output = []
+        self.assertFalse(sample.prepare(stock, sample.parse(arguments), report=output.append))
+        message = " ".join(output)
+        for part in ("確認画面まで進みました", "照合していません", "発注していません", "「注文発注」は押さないでください"):
+            self.assertIn(part, message)
+        self.assertNotIn("中止", message)
 
     def test_read_only_clients_cannot_prepare_orders(self):
         stock = object.__new__(STOCK)
