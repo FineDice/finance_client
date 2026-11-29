@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 import re
 from typing import Optional
+import unicodedata
 
 from selenium.common import exceptions
 from selenium.webdriver.common.by import By
@@ -14,7 +15,11 @@ from selenium.webdriver.support.ui import WebDriverWait
 from .read_recovery import EMPTY, normalize
 
 _CODE = re.compile(r"[0-9][0-9A-Z]{3}")
-_NUMBER = re.compile(r"[0-9][0-9,]*(?:\.[0-9]+)?")
+# A number is accepted only with its whole text: an optional bracket and unit, nothing else.
+_NUMBER = r"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)"
+_NUMBER_TEXT = re.compile(rf"\(?\s*{_NUMBER}\s*(?:株|円)?\s*\)?")
+_QUANTITIES = re.compile(rf"{_NUMBER}\s*株?\s*\(\s*{_NUMBER}\s*(?:株\s*)?\)?")  # shares (open shares)
+_MARKET_PRICE = re.compile(r"(?:--|成行)\s*円?")
 _DATE = re.compile(r"(?:\d{2}|\d{4})/\d{1,2}/\d{1,2}")
 _SPOT_SIDES = ("現物買", "現物売")
 
@@ -56,11 +61,10 @@ class Order:
 
 
 def _number(text, whole=False):
-    value = str(text).strip().lstrip("(").strip()
-    match = _NUMBER.match(value)
-    if match is None or (whole and "." in match[0]):
+    match = _NUMBER_TEXT.fullmatch(unicodedata.normalize("NFKC", str(text)).strip())
+    if match is None or (whole and "." in match[1]):
         raise InquiryError("A number on the screen could not be read")
-    number = match[0].replace(",", "")
+    number = match[1].replace(",", "")
     return int(number) if whole else float(number)
 
 
@@ -75,6 +79,11 @@ def _one(element, selector):
     return found[0]
 
 
+def _says_empty(driver, task):
+    body = normalize(driver.find_element(By.TAG_NAME, "body").text)
+    return any(normalize(message) in body for message in EMPTY[task])
+
+
 def _wait_for_list(driver, task, selector, timeout):
     """Return the list elements, or an empty list only if the screen says that there is nothing."""
 
@@ -82,8 +91,7 @@ def _wait_for_list(driver, task, selector, timeout):
         elements = browser.find_elements(By.CSS_SELECTOR, selector)
         if elements:
             return ("list", elements)
-        body = normalize(browser.find_element(By.TAG_NAME, "body").text)
-        if any(normalize(message) in body for message in EMPTY[task]):
+        if _says_empty(browser, task):
             return ("empty", [])
         return False
 
@@ -146,14 +154,17 @@ def _read_order(first, second):
     side = _one(lower[0], "p.seeds-sticker").text.strip()
     account = " ".join(lower[0].text.replace(side, "", 1).split())
     dates = _lines(lower[1])
-    quantities = [_number(match, whole=True) for match in _NUMBER.findall(lower[2].text)]
+    shares = _QUANTITIES.fullmatch(unicodedata.normalize("NFKC", lower[2].text).strip())
+    if shares is None:
+        raise InquiryError("The shares of an order could not be read")
+    quantities = [_number(group, whole=True) for group in shares.groups()]
     condition = " ".join(lower[3].text.split())
     prices = _lines(lower[4])
     if (not re.fullmatch(r"\d+", order_id) or not name or len(codes) != 1 or "/" not in rest or side not in _SPOT_SIDES
             or len(dates) != 2 or not all(_DATE.fullmatch(date) for date in dates)
-            or len(quantities) != 2 or quantities[1] > quantities[0] or not condition or not prices):
+            or quantities[1] > quantities[0] or not condition or not prices):
         raise InquiryError("An order could not be read")
-    price = None if prices[0].startswith(("--", "成行")) else _number(prices[0])
+    price = None if _MARKET_PRICE.fullmatch(unicodedata.normalize("NFKC", prices[0])) else _number(prices[0])
     return Order(order_id, normalize(upper[1].text), normalize(upper[2].text), codes[0], name, side, account,
                  dates[0], dates[1], quantities[0], quantities[1], condition, price)
 
@@ -173,8 +184,11 @@ def read_orders(driver, timeout=20):
         if len(counts) != 1:
             raise InquiryError("The number of orders is not shown")
         rows = tables[0].find_elements(By.XPATH, "./tbody/tr")
-        if len(rows) != 2 * int(counts[0].replace(",", "")):
+        count = int(counts[0].replace(",", ""))
+        if len(rows) != 2 * count:
             raise InquiryError("The rows don't match the number of orders (condition rows, execution rows or paging)")
+        if count == 0 and not _says_empty(driver, "orders"):
+            raise InquiryError("The order table is empty without the message that there are no orders")
         return [_read_order(rows[index], rows[index + 1]) for index in range(0, len(rows), 2)]
     except exceptions.WebDriverException as error:
         raise InquiryError(f"The order list could not be read: {type(error).__name__}") from None

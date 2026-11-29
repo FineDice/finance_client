@@ -123,6 +123,36 @@ class InquiryTests(unittest.TestCase):
                 self.load(html)
                 self.read(read_orders)
 
+    def test_an_order_table_without_rows_needs_the_empty_message(self):
+        self.load(orders_page("", 0))
+        with self.assertRaises(InquiryError):
+            self.read(read_orders)
+        self.load("<p>現在、お客さまの株式未約定注文はございません。</p>" + orders_page("", 0))
+        self.assertEqual(self.read(read_orders), [])
+
+    def test_the_empty_message_does_not_hide_a_counted_order(self):
+        self.load("<p>注文はありません</p>" + orders_page("", 1))
+        with self.assertRaises(InquiryError):
+            self.read(read_orders)
+
+    def test_numbers_with_unexpected_characters_are_rejected(self):
+        for html in (orders_page(order_rows(quantity="100abc<br>(100"), 1),
+                     orders_page(order_rows(quantity="200株<br>(100株)x"), 1),
+                     orders_page(order_rows(quantity="200株<br>(100株)<br>5"), 1),
+                     orders_page(order_rows(price="1,2x<br>1,200"), 1),
+                     orders_page(order_rows(price="--?<br>1,200"), 1)):
+            with self.subTest(html=html[-260:]), self.assertRaises(InquiryError):
+                self.load(html)
+                self.read(read_orders)
+        for quantity, price in (("123abc", "1"), ("100", "1,2x"), ("100", "1円x")):
+            with self.subTest(quantity=quantity, price=price), self.assertRaises(InquiryError):
+                self.load(holdings_page(("特定預り", [holding_row("架空商事", "1111", quantity, "0", price, "1")])))
+                self.read(read_holdings)
+
+    def test_numbers_with_their_units_are_read(self):
+        self.load(holdings_page(("特定預り", [holding_row("架空商事", "1111", "1,000株", "100株)", "1,234.5円", "1,300 円")])))
+        self.assertEqual(self.read(read_holdings), [Holding("1111", "架空商事", 1000, 100, 1234.5, 1300.0, "特定預り")])
+
     def test_stock_stops_if_the_inquiry_page_cannot_be_opened(self):
         stock = object.__new__(STOCK)
         stock.driver = Mock()
