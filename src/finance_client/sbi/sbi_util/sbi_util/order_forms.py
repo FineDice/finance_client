@@ -23,7 +23,6 @@ _PERIOD_FIELDS = {"normal": [("selected_limit_in", "limit_in")], "oco": [("oco_s
                   "ifdoco": [("ifoco_selected_limit_in", "ifoco_limit_in"), ("doneoco_selected_limit_in", "doneoco_limit_in")]}
 _NUMBER = re.compile(r"(?<![0-9.,])(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?(?![0-9]|[.,][0-9])")
 _DATE = re.compile(r"(\d{4}|\d{2})/(\d{1,2})/(\d{1,2})")
-IFDOCO_WARNING = "期間が権利付き最終日と権利落ち日をまたぐと、IFD2（売りのOCO）が発注されない場合があります。約定後に損切り注文の有無を照会してください。"
 
 
 class OrderFormError(OperationRecoveryError):
@@ -32,16 +31,19 @@ class OrderFormError(OperationRecoveryError):
     order_not_submitted = True
 
 
+class UnverifiedConfirmation(OrderFormError):
+    """The confirmation screen was reached, but its items cannot be compared with the request yet."""
+
+
 @dataclass(frozen=True)
 class PreparedOrder:
     """A form which reached the confirmation screen. The browser stays there; no order has been placed."""
 
     code: str
     side: str
-    order_type: str  # "逆指値", "OCO" or "IFDOCO"
+    order_type: str  # "逆指値" or "OCO"
     quantity: int  # shares
     rows: dict  # the confirmation table, label -> text, without spaces
-    warnings: tuple = ()
 
 
 def _price(value, name):
@@ -231,15 +233,11 @@ def _verify_stop(text, trigger, limit):
     match = re.search(r"現在値が([0-9,.]+)円以下(.*)", text)
     if not match or _numbers(match[1]) != [trigger]:
         raise OrderFormError("The confirmation shows another stop condition")
-    if (limit is None and "成行" not in match[2]) or (limit is not None and (_numbers(match[2]) != [limit] or "成行" in match[2])):
+    after = match[2]
+    # No execution condition was requested (不成, 引指, 寄指, 引成, 寄成).
+    wrong = any(condition in after for condition in ("不成", "引", "寄"))
+    if wrong or (limit is None and "成行" not in after) or (limit is not None and (_numbers(after) != [limit] or "成行" in after)):
         raise OrderFormError("The confirmation shows another order after the stop")
-
-
-def _all_rows_show(rows, prices):
-    shown = [number for label, text in rows.items() if label not in ("銘柄コード", "株数", "期間") for number in _numbers(text)]
-    for price in prices:
-        if price is not None and price not in shown:
-            raise OrderFormError("A requested price is not on the confirmation screen")
 
 
 def open_sell_page(driver, code, quantity, timeout=20):
@@ -317,6 +315,10 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
         form.period(expires_on)
         rows = form.to_confirmation(password, "現物売")
         _verify_common(rows, code, "現物売", quantity, expires_on)
+        if "OCO注文" not in rows.values():
+            raise OrderFormError("The confirmation does not show an OCO order")
+        if _row(rows, "OCO1(指値)/執行条件") != "指値":
+            raise OrderFormError("The confirmation shows another execution condition for the take profit order")
         if _numbers(_row(rows, "OCO1(指値)/価格")) != [profit]:
             raise OrderFormError("The confirmation shows another take profit price")
         _verify_stop(_row(rows, "OCO2(逆指値)/条件"), trigger, limit)
@@ -327,7 +329,10 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
 
 def prepare_buy_ifdoco(driver, password, code, quantity, take_profit, stop_trigger, limit_price=None, stop_limit=None,
                        expires_on=None, timeout=20):
-    """On the buy page, prepare a buy (market, or limit_price) which places a sell OCO when it is executed."""
+    """On the buy page, fill a buy with a sell OCO up to the confirmation screen, then raise UnverifiedConfirmation."""
+    # The IFDOCO confirmation has not been surveyed: which rows hold the buy method, its price and the take profit
+    # is unknown, so success cannot be claimed. If the period spans a rights date, the OCO may also not be placed
+    # after the buy is executed; callers must check for the stop order afterwards.
     _check_request(code, quantity, expires_on)
     profit, trigger = _price(take_profit, "take_profit"), _price(stop_trigger, "stop_trigger")
     buy = None if limit_price is None else _price(limit_price, "limit_price")
@@ -349,14 +354,7 @@ def prepare_buy_ifdoco(driver, password, code, quantity, take_profit, stop_trigg
         if limit is not None:
             form.text("doneoco2_gsn_input_price", _plain(limit))
         form.period(expires_on)
-        rows = form.to_confirmation(password, "現物買")
-        _verify_common(rows, code, "現物買", quantity, expires_on)
-        # The IFDOCO confirmation has not been surveyed, so its labels are not relied on.
-        conditions = [text for text in rows.values() if "現在値が" in text]
-        if len(conditions) != 1:
-            raise OrderFormError("The confirmation does not show one stop condition")
-        _verify_stop(conditions[0], trigger, limit)
-        _all_rows_show(rows, (buy, profit))
+        form.to_confirmation(password, "現物買")
     except exceptions.WebDriverException as error:
         raise OrderFormError(f"The form could not be prepared: {type(error).__name__}") from None
-    return PreparedOrder(code, "現物買", "IFDOCO", quantity, rows, (IFDOCO_WARNING,))
+    raise UnverifiedConfirmation("The IFDOCO confirmation screen is shown, but it cannot be verified yet; no order was placed")

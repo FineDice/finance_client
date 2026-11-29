@@ -92,7 +92,8 @@ document.getElementById('botton1').onclick = () => {
     rows.push(['期間', until('oco_selected_limit_in', 'oco_limit_in')], ['株数', value('oco_input_quantity') + ' 株'],
       ['OCO1(指値)/<br>価格', value('oco1_input_price') + ' 円'],
       ['OCO2(逆指値)/<br>条件', '現在値が' + value('oco2_input_trigger_price') + '円以下になった時点で'
-        + after('nariyuki_oco', 'oco2_gsn_input_price') + 'に訂正'], ['預り区分', '特定預り']);
+        + after('nariyuki_oco', 'oco2_gsn_input_price') + 'に訂正'], ['預り区分', '特定預り'],
+      ['注文種類', 'OCO注文'], ['OCO1(指値)/<br>執行条件', '指値']);
   } else {
     rows.push(['期間', until('ifoco_selected_limit_in', 'ifoco_limit_in')], ['株数', value('ifdoco_input_quantity') + ' 株'],
       ['IFD1/価格', checked('nariyuki_ifdoco_u') ? '成行' : value('ifoco_input_price') + ' 円'],
@@ -173,16 +174,16 @@ class OrderFormTests(unittest.TestCase):
                 self.assertEqual(result.rows["条件"], f"現在値が900円以下になった時点で{after}で執行")
                 self.assertEqual(self.state(), [1, False])
 
-    def test_buy_ifdoco_selects_the_specific_account_and_warns_about_rights_dates(self):
-        for limit, first in ((1000, "1000円"), (None, "成行")):
-            with self.subTest(limit=limit):
-                self.load_buy()
-                result = prepare_buy_ifdoco(self.browser, TYPED_ON_THE_FORM, "1111", 100, take_profit=1300, stop_trigger=900,
-                                            limit_price=limit, expires_on=EXPIRY, timeout=2)
-                self.assertEqual(result.rows["IFD1/価格"], first)
-                self.assertEqual(result.rows["預り区分"], "特定預り")
-                self.assertTrue(any("権利" in warning for warning in result.warnings))
+    def test_buy_ifdoco_reaches_the_confirmation_but_is_not_reported_as_prepared(self):
+        for limit, change in ((1000, ""), (None, ""), (None, "rows[4][1] = '1000円';")):
+            with self.subTest(limit=limit, change=change):
+                self.load_buy(setup=f"window.tamper = rows => {{ {change} }};")
+                with self.assertRaisesRegex(OrderFormError, "cannot be verified"):
+                    prepare_buy_ifdoco(self.browser, TYPED_ON_THE_FORM, "1111", 100, take_profit=1300, stop_trigger=900,
+                                       limit_price=limit, expires_on=EXPIRY, timeout=2)
                 self.assertEqual(self.state(), [1, False])
+                self.assertEqual(self.browser.execute_script(
+                    "return document.querySelector('h2').textContent"), "注文確認(現物買)")
 
     def test_a_preselected_confirmation_skip_is_unticked_before_continuing(self):
         self.load(skip_checked=True, setup="document.getElementById('botton2').style.display = '';")
@@ -236,11 +237,24 @@ class OrderFormTests(unittest.TestCase):
         for name, change in (("code", "rows[1][1] = '2222'"), ("side", "rows[0][1] = '現物買'"), ("shares", "rows[3][1] = '2000 株'"),
                              ("take profit", "rows[4][1] = '13000 円'"), ("trigger", "rows[5][1] = rows[5][1].replace('900', '90')"),
                              ("direction", "rows[5][1] = rows[5][1].replace('以下', '以上')"), ("expiry", "rows[2][1] = '26/12/01'"),
-                             ("account", "rows[6][1] = '一般預り'"), ("missing row", "rows.splice(5, 1)")):
+                             ("account", "rows[6][1] = '一般預り'"), ("missing row", "rows.splice(5, 1)"),
+                             ("order type", "rows[7][1] = '通常注文'"), ("no order type", "rows.splice(7, 1)"),
+                             ("execution condition", "rows[8][1] = '不成'"), ("no execution condition", "rows.splice(8, 1)"),
+                             ("conditional stop limit", "rows[5][1] = rows[5][1].replace('成行に', '引成に')")):
             with self.subTest(name):
                 self.load(setup=f"window.tamper = rows => {{ {change}; }};")
                 with self.assertRaises(OrderFormError):
                     self.oco()
+                self.assertEqual(self.state(), [1, False])
+
+    def test_an_unrequested_execution_condition_after_the_stop_is_an_error(self):
+        for condition in ("不成", "引指", "寄指"):
+            with self.subTest(condition=condition):
+                self.load(setup="window.tamper = rows => {"
+                          f" rows[4][1] = rows[4][1].replace('890円', '890円({condition})'); }};")
+                with self.assertRaises(OrderFormError):
+                    prepare_stop_sell(self.browser, TYPED_ON_THE_FORM, "1111", 100, 900, limit_price=890, expires_on=EXPIRY,
+                                      timeout=2)
                 self.assertEqual(self.state(), [1, False])
 
     def test_a_receipt_instead_of_a_confirmation_is_reported_as_unknown(self):
@@ -270,7 +284,7 @@ class OrderFormTests(unittest.TestCase):
         for order, method in (("stop", "place_stop_sell"), ("oco", "place_oco_sell"), ("ifdoco", "place_buy_ifdoco")):
             with self.subTest(order=order):
                 stock = Mock()
-                getattr(stock, method).return_value = Mock(rows={"銘柄コード": "9999"}, warnings=())
+                getattr(stock, method).return_value = Mock(rows={"銘柄コード": "9999"})
                 arguments = [order, "--code", "1111", "--quantity", "100", "--stop", "900"]
                 arguments += [] if order == "stop" else ["--take-profit", "1300"]
                 output = []

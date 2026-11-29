@@ -65,8 +65,6 @@ def prepare(stock, args, report=print):
     if args.show:
         for label, value in result.rows.items():
             report(f"  {label}: {value}")
-    for warning in result.warnings:
-        report(f"注意: {warning}")
     return True
 
 
