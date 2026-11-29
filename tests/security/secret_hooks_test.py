@@ -14,8 +14,8 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[2]
 
 
-def command(root, *args, input=None):
-    return subprocess.run(args, cwd=root, input=input, text=True, encoding="utf-8",
+def command(root, *args, stdin_text=None):
+    return subprocess.run(args, cwd=root, input=stdin_text, text=True, encoding="utf-8",
                           errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=90)
 
