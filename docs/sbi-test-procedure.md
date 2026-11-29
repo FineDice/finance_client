@@ -65,6 +65,8 @@ finance_client側のこのサンプルは `--connect` なしで実口座の照�
 発注せずに実画面の入力までを確認する場合は `--prepare-only` を使います。
 注文一覧の照会、注文画面への移動、数量・指値・取引パスワードの入力、
 入力値の保持と発注ボタンの表示・有効状態を確認して終了します。最終ボタンはクリックしません。
+確認のためにチェックした「確認画面を省略」は、終了前に外します（途中で停止した場合も外します）。
+外せなかった場合はエラーになります。その画面の発注ボタンは押さないでください。
 
 ```cmd
 python samples/sbi_order_cycle.py --env-file "..\trade_strategy\.env" --symbol CODE --units UNITS --price PRICE --prepare-only
