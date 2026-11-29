@@ -527,6 +527,22 @@ class SeleniumRecoveryTests(unittest.TestCase):
         self.assertFalse(self.browser.execute_script("return !!window.submitted"))
         self.assertFalse(getattr(stock, "_pending_trade_outcome", False))
 
+    def test_sell_prepare_only_fills_form_without_final_click(self):
+        form = ("<p>売買単位：100</p><label>注文数量<input></label><label>指値<input></label>"
+                "<label>取引パスワード<input type='password'></label>"
+                "<label>確認画面を省略<input type='checkbox'></label>"
+                "<button onclick='window.submitted=true'>発注</button>")
+        stock = self.stock()
+        stock._check_device_verification = Mock(return_value=False)
+        sell_link = Mock()
+        sell_link.click.side_effect = lambda: self.load(form)
+        stock._get_positions_legacy = Mock(return_value=[
+            {"symbol_name": "fixture", "symbol_index": 1111, "holding": 200, "sell_link": sell_link}])
+        self.assertEqual(stock.sell_to_close_buy_order("1111", 2, order_price=123, submit=False), (True, None))
+        self.assertEqual(self.driver.find_element(By.NAME, "input_quantity").get_property("value"), "200")
+        self.assertFalse(self.browser.execute_script("return !!window.submitted"))
+        self.assertFalse(getattr(stock, "_pending_trade_outcome", False))
+
     def test_prepare_only_rejects_rewritten_values_without_final_click(self):
         self.load("<p>売買単位：100</p><label>注文数量<input></label><label>指値<input></label>"
                   "<label>取引パスワード<input type='password'></label>"

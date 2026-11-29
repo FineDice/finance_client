@@ -841,7 +841,7 @@ class STOCK:
     def buy_less_than_unit(self, symbol, volume: int):
         raise Exception("Not implemented")
 
-    def sell_to_close_buy_order(self, symbol, volume, order_price=None):
+    def sell_to_close_buy_order(self, symbol, volume, order_price=None, *, submit=True):
         """
         Sell to close
 
@@ -849,6 +849,7 @@ class STOCK:
             symbol (str): symbol name or id
             volume (int): volume of order. try to buy with (volume * unit) * order_price
             order_price (float, optional): price to order. Defaults to None.
+            submit (bool): False checks preparation only, without placing an order.
 
         Returns:
             _type_: _description_
@@ -878,7 +879,7 @@ class STOCK:
                     break
             if is_clicked:
                 return self.filling_order_page(
-                    volume, self.trading_pass, price=order_price
+                    volume, self.trading_pass, price=order_price, submit=submit
                 )
             else:
                 self.logger.warning(f"{symbol} is not found on symbol column.")
