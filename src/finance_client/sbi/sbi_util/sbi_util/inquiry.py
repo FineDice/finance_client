@@ -24,7 +24,7 @@ _DATE = re.compile(r"(?:\d{2}|\d{4})/\d{1,2}/\d{1,2}")
 _SPOT_SIDES = ("現物買", "現物売")
 # Surveyed order types, with the number of condition rows below the order's two rows.
 _CONDITION_ROWS = {"通常注文": 0, "逆指値注文": 1, "OCO注文": 1}
-# The condition row of an OCO order, without spaces: "現在値がN円以下になった時点で成行に訂正".
+# The condition row of an OCO order, without spaces: "現在値がN円以下になった時点で成行に訂正" (or "…でM円に訂正").
 _OCO_TRIGGER = re.compile(rf"(?:OCO:?)?現在値が{_NUMBER}円(以上|以下)になった時点で((?:(?!になった時点で).)+)に訂正")
 
 
@@ -66,7 +66,8 @@ class Order:
     # Read from the condition row of an OCO order; all None if its text is not the known one (and for stop orders).
     trigger_price: Optional[float] = None
     trigger_direction: Optional[str] = None  # "以上" or "以下": which side of the price triggers
-    triggered_order: Optional[str] = None  # what the order is changed to, e.g. "成行"
+    triggered_order: Optional[str] = None  # what the order is changed to, as displayed, e.g. "成行" or "800円"
+    triggered_price: Optional[float] = None  # the limit price after the trigger; None unless shown as "N円"
 
 
 def _number(text, whole=False):
@@ -199,7 +200,9 @@ def _read_order_rows(rows):
             order = replace(order, condition_detail=details[0])
             trigger = _OCO_TRIGGER.fullmatch(normalize(details[0])) if order.order_type == "OCO注文" else None
             if trigger:
-                order = replace(order, trigger_price=_number(trigger[1]), trigger_direction=trigger[2], triggered_order=trigger[3])
+                limit = _number(trigger[3]) if re.fullmatch(rf"{_NUMBER}円", trigger[3]) else None
+                order = replace(order, trigger_price=_number(trigger[1]), trigger_direction=trigger[2],
+                                triggered_order=trigger[3], triggered_price=limit)
         orders.append(order)
     return orders
 

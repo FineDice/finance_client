@@ -178,6 +178,18 @@ class InquiryTests(unittest.TestCase):
                 order = self.read(read_orders)[0]
                 self.assertEqual((order.trigger_price, order.trigger_direction, order.triggered_order), expected)
 
+    def test_a_limit_price_after_the_trigger_is_also_a_number(self):
+        oco = order_rows(kind="OCO<br>注文")
+        for text, expected in (("OCO：現在値が900円以下になった時点で800円に訂正", (900.0, "以下", "800円", 800.0)),
+                               ("現在値が1,300円以下になった時点で 1,200.5 円に訂正", (1300.0, "以下", "1,200.5円", 1200.5)),
+                               ("OCO：現在値が900円以上になった時点で成行に訂正", (900.0, "以上", "成行", None)),
+                               ("現在値が900円以下になった時点で8,00円に訂正", (900.0, "以下", "8,00円", None)),
+                               ("現在値が900円以下になった時点で指値(800円)に訂正", (900.0, "以下", "指値(800円)", None))):
+            with self.subTest(text=text):
+                self.load(orders_page(oco + self.condition_row(text), 1))
+                order = self.read(read_orders)[0]
+                self.assertEqual((order.trigger_price, order.trigger_direction, order.triggered_order, order.triggered_price), expected)
+
     def test_an_unknown_condition_text_gives_no_trigger_values(self):
         oco = order_rows(kind="OCO<br>注文")
         for text in ("現在値が900円になった時点で成行に訂正", "現在値が9,00円以下になった時点で成行に訂正",
