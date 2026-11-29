@@ -36,6 +36,9 @@ _MAX_NODES = 15000
 _FORM_CODES = frozenset(order_type.PendingOrderConditions + order_type.PERIODS
                         + [order_type.GNERAL_DEPOSIT, order_type.TOKUTEI_DEPOSIT, "on"])
 
+# Radio buttons choosing the execution type or the period of an order; their short values are form codes.
+_ORDER_CHOICE_FIELDS = re.compile(r"(?:sasinari_kbn|selected_limit_in)$")
+
 _VALUE_TYPES = ("radio", "checkbox", "submit", "button", "reset", "image")
 _STRUCTURE_ATTRIBUTES = ("id", "name", "class", "type", "for", "role")
 _LABEL_ATTRIBUTES = ("alt", "title", "aria-label", "placeholder")
@@ -121,14 +124,21 @@ def _mask_codes(value):
 def _sanitize_identifier(value):
     """Keep id/name/class values, which locate elements, without embedded numbers or tokens."""
     value = str(value)[:200]
-    value = re.sub(r"[A-Za-z0-9+/=_%]{24,}", lambda m: "[token]" if re.search(r"\d", m[0]) else m[0], value)
+    # Underscores separate the words of field names such as "oco2_gsn_input_trigger_price", so a token
+    # is a long unbroken run with a digit, or a long run mixing upper case, lower case and digits.
+    value = re.sub(r"[A-Za-z0-9+/=%]{20,}", lambda m: "[token]" if re.search(r"\d", m[0]) else m[0], value)
+    value = re.sub(r"[A-Za-z0-9_\-]{24,}", lambda m: "[token]" if all(re.search(p, m[0]) for p in (r"\d", "[a-z]", "[A-Z]")) else m[0], value)
     value = _mask_codes(value)
     return value if value.isascii() else sanitize_text(value)
 
 
-def _sanitize_value(value):
+def _sanitize_value(value, attributes):
     """Keep only known public form codes and button labels; any other value may identify the account."""
     if value in _FORM_CODES or re.fullmatch(r"[0-9]{0,2}", value):
+        return value
+    is_order_choice = (str(attributes.get("type", "")).lower() == "radio"
+                       and _ORDER_CHOICE_FIELDS.search(str(attributes.get("name", ""))))
+    if is_order_choice and re.fullmatch(r"(?!.*[0-9]{3})[A-Za-z0-9_]{1,16}", value):
         return value
     if value.isascii():
         return "[value]"
@@ -143,7 +153,7 @@ def sanitize_node(node):
         elif name in _LABEL_ATTRIBUTES:
             attributes[name] = sanitize_text(value)
         elif name == "value":
-            attributes[name] = _sanitize_value(value)
+            attributes[name] = _sanitize_value(value, node["attributes"])
     result = {"tag": node["tag"]}
     if attributes:
         result["attributes"] = attributes

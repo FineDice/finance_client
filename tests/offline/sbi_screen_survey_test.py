@@ -14,7 +14,7 @@ from selenium import webdriver
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src/finance_client/sbi/sbi_util"))
 sys.path.insert(0, str(ROOT / "samples"))
-from sbi_util.screen_survey import ScreenSurveyError, capture, sanitize_text  # noqa: E402
+from sbi_util.screen_survey import ScreenSurveyError, capture, sanitize_node, sanitize_text  # noqa: E402
 import sbi_screen_survey  # noqa: E402
 
 PRIVATE = ("山田", "太郎", "トヨタ", "日本取引所", "ソニー", "7203", "6758", "1234567", "987,654", "987654", "2468",
@@ -75,6 +75,34 @@ class TextTests(unittest.TestCase):
                      "注文を受け付けた山田太郎の口座をご確認ください"):
             with self.subTest(text=text):
                 self.assertEqual(sanitize_text(text), "[text]")
+
+
+class AttributeTests(unittest.TestCase):
+    @staticmethod
+    def clean(**attributes):
+        return sanitize_node({"tag": "input", "attributes": attributes})["attributes"]
+
+    def test_long_field_names_survive_and_tokens_do_not(self):
+        for name in ("oco2_gsn_input_trigger_price", "gyakusashine_sashine_ifdoco_u", "doneoco2_input_trigger_price"):
+            with self.subTest(name=name):
+                self.assertEqual(self.clean(name=name, id=name), {"name": name, "id": name})
+        for token in ("a8F3kQ9zLm2XpR7tVbN4cD6eH1jS", "sess_a8F3kQ9zLm2XpR7tVbN4cD6eH1jS", "QUJDREVGR0hJSktMTU5PUDEyMzQ1Njc4OTA="):
+            with self.subTest(token=token):
+                self.assertNotIn("kQ9z", self.clean(id=token)["id"])
+                self.assertIn("[token]", self.clean(id=token)["id"])
+
+    def test_radio_codes_are_kept_only_for_order_form_fields(self):
+        for name in ("in_sasinari_kbn", "oco2_gsn_sasinari_kbn", "selected_limit_in", "ifoco_selected_limit_in"):
+            with self.subTest(name=name):
+                self.assertEqual(self.clean(type="radio", name=name, value="this_week")["value"], "this_week")
+        for attributes in ({"type": "radio", "name": "owner"}, {"type": "hidden", "name": "in_sasinari_kbn"},
+                           {"type": "checkbox", "name": "selected_limit_in"}):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(self.clean(value="taro_yamada", **attributes)["value"], "[value]")
+        # Even in an order form field, only short words without long numbers are codes.
+        for value in ("taro-yamada-0001", "a8F3kQ9zLm2XpR7tVbN4", "user 1"):
+            with self.subTest(value=value):
+                self.assertEqual(self.clean(type="radio", name="selected_limit_in", value=value)["value"], "[value]")
 
 
 class CaptureTests(unittest.TestCase):
