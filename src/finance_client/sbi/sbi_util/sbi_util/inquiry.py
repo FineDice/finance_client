@@ -3,7 +3,7 @@
 # A screen which doesn't match the surveyed structure stops the read with InquiryError. A partial
 # or guessed result could make a caller believe that a holding has no protective order.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import Optional
 import unicodedata
@@ -22,6 +22,10 @@ _QUANTITIES = re.compile(rf"{_NUMBER}\s*株?\s*\(\s*{_NUMBER}\s*(?:株\s*)?\)?")
 _MARKET_PRICE = re.compile(r"(?:--|成行)\s*円?")
 _DATE = re.compile(r"(?:\d{2}|\d{4})/\d{1,2}/\d{1,2}")
 _SPOT_SIDES = ("現物買", "現物売")
+# Surveyed order types, with the number of condition rows below the order's two rows.
+_CONDITION_ROWS = {"通常注文": 0, "逆指値注文": 1, "OCO注文": 1}
+# The condition row of an OCO order, without spaces: "現在値がN円以下になった時点で成行に訂正".
+_OCO_TRIGGER = re.compile(rf"(?:OCO:?)?現在値が{_NUMBER}円(以上|以下)になった時点で((?:(?!になった時点で).)+)に訂正")
 
 
 class InquiryError(RuntimeError):
@@ -47,7 +51,7 @@ class Holding:
 class Order:
     order_id: str
     status: str  # as displayed, e.g. "注文中"
-    order_type: str  # as displayed, e.g. "通常注文"
+    order_type: str  # "通常注文", "逆指値注文" or "OCO注文"
     code: str
     name: str
     side: str  # "現物買" or "現物売"
@@ -57,7 +61,12 @@ class Order:
     quantity: int  # shares
     open_quantity: int  # shares not yet executed
     condition: str  # as displayed, e.g. "指値"
-    price: Optional[float]  # None for a market order
+    price: Optional[float]  # None for a market order, and for a stop order whose prices are in condition_detail
+    condition_detail: Optional[str] = None  # text of the condition row of a stop or OCO order, as displayed
+    # Read from the condition row of an OCO order; all None if its text is not the known one (and for stop orders).
+    trigger_price: Optional[float] = None
+    trigger_direction: Optional[str] = None  # "以上" or "以下": which side of the price triggers
+    triggered_order: Optional[str] = None  # what the order is changed to, e.g. "成行"
 
 
 def _number(text, whole=False):
@@ -160,19 +169,44 @@ def _read_order(first, second):
     quantities = [_number(group, whole=True) for group in shares.groups()]
     condition = " ".join(lower[3].text.split())
     prices = _lines(lower[4])
+    order_type = normalize(upper[2].text)
     if (not re.fullmatch(r"\d+", order_id) or not name or len(codes) != 1 or "/" not in rest or side not in _SPOT_SIDES
             or len(dates) != 2 or not all(_DATE.fullmatch(date) for date in dates)
             or quantities[1] > quantities[0] or not condition or not prices):
         raise InquiryError("An order could not be read")
-    price = None if _MARKET_PRICE.fullmatch(unicodedata.normalize("NFKC", prices[0])) else _number(prices[0])
-    return Order(order_id, normalize(upper[1].text), normalize(upper[2].text), codes[0], name, side, account,
+    first_price = unicodedata.normalize("NFKC", prices[0])
+    unpriced_stop = order_type == "逆指値注文" and condition == "-" and first_price == "-"
+    price = None if unpriced_stop or _MARKET_PRICE.fullmatch(first_price) else _number(first_price)
+    return Order(order_id, normalize(upper[1].text), order_type, codes[0], name, side, account,
                  dates[0], dates[1], quantities[0], quantities[1], condition, price)
 
 
+def _read_order_rows(rows):
+    orders, index = [], 0
+    while index < len(rows):
+        if index + 1 >= len(rows):
+            raise InquiryError("An order row has no second row")
+        order = _read_order(rows[index], rows[index + 1])
+        index += 2
+        details = []
+        while index < len(rows) and len(rows[index].find_elements(By.XPATH, "./td")) == 1:
+            details.append(" ".join(rows[index].text.split()))
+            index += 1
+        expected = _CONDITION_ROWS.get(order.order_type)
+        if expected is None or len(details) != expected or not all(details):
+            raise InquiryError("The order type or its condition rows are not the surveyed ones")
+        if details:
+            order = replace(order, condition_detail=details[0])
+            trigger = _OCO_TRIGGER.fullmatch(normalize(details[0])) if order.order_type == "OCO注文" else None
+            if trigger:
+                order = replace(order, trigger_price=_number(trigger[1]), trigger_direction=trigger[2], triggered_order=trigger[3])
+        orders.append(order)
+    return orders
+
+
 def read_orders(driver, timeout=20):
-    """Return the orders listed on the order inquiry, in the view the screen shows (normal orders only)."""
-    # Only orders drawn as two rows are understood. Condition rows (stop, OCO and IFD orders) and
-    # execution rows have not been surveyed yet, so such a list raises InquiryError.
+    """Return the orders listed on the order inquiry, in the view the screen shows (normal, stop and OCO orders)."""
+    # IFD and IFDOCO orders and execution rows have not been surveyed, so such a list raises InquiryError.
     try:
         tables = _wait_for_list(driver, "orders", "table.seeds-complex-table", timeout)
         if not tables:
@@ -185,10 +219,11 @@ def read_orders(driver, timeout=20):
             raise InquiryError("The number of orders is not shown")
         rows = tables[0].find_elements(By.XPATH, "./tbody/tr")
         count = int(counts[0].replace(",", ""))
-        if len(rows) != 2 * count:
-            raise InquiryError("The rows don't match the number of orders (condition rows, execution rows or paging)")
-        if count == 0 and not _says_empty(driver, "orders"):
+        if count == 0 and not rows and not _says_empty(driver, "orders"):
             raise InquiryError("The order table is empty without the message that there are no orders")
-        return [_read_order(rows[index], rows[index + 1]) for index in range(0, len(rows), 2)]
+        orders = _read_order_rows(rows)
+        if len(orders) != count:
+            raise InquiryError("The listed orders don't match the number of orders (unsurveyed rows or paging)")
+        return orders
     except exceptions.WebDriverException as error:
         raise InquiryError(f"The order list could not be read: {type(error).__name__}") from None

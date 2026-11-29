@@ -153,6 +153,56 @@ class InquiryTests(unittest.TestCase):
         self.load(holdings_page(("特定預り", [holding_row("架空商事", "1111", "1,000株", "100株)", "1,234.5円", "1,300 円")])))
         self.assertEqual(self.read(read_holdings), [Holding("1111", "架空商事", 1000, 100, 1234.5, 1300.0, "特定預り")])
 
+    @staticmethod
+    def condition_row(text="現在値が900円以下になった時点で成行"):
+        return f"<tr><td class='seeds-left seeds-border-right'>{text}</td></tr>"
+
+    def test_stop_and_oco_orders_keep_their_condition_row(self):
+        stop = order_rows(number="201", status="待機中", kind="逆指値<br>注文", side="現物買", condition="-",
+                          price="-<br>1,200<span>円</span>", quantity="100<span>株</span><br>(100<span>株)</span>")
+        oco = order_rows(number="202", kind="OCO<br>注文")
+        self.load(orders_page(stop + self.condition_row() + oco + self.condition_row("逆指値 900円以下") + order_rows(), 3))
+        orders = self.read(read_orders)
+        self.assertEqual(orders[0], Order("201", "待機中", "逆指値注文", "1111", "架空商事", "現物買", "特定 / A", "26/11/30", "26/12/18",
+                                          100, 100, "-", None, "現在値が900円以下になった時点で成行"))
+        self.assertEqual([(o.order_id, o.order_type, o.price, o.condition_detail) for o in orders[1:]],
+                         [("202", "OCO注文", 1234.5, "逆指値 900円以下"), ("123", "通常注文", 1234.5, None)])
+
+    def test_the_trigger_of_an_oco_order_is_read_from_its_condition_row(self):
+        oco = order_rows(kind="OCO<br>注文")
+        for text, expected in (("現在値が900円以下になった時点で成行に訂正", (900.0, "以下", "成行")),
+                               ("OCO：現在値が 1,234.5 円以上になった時点で成行に訂正", (1234.5, "以上", "成行")),
+                               ("現在値が<span>900</span>円以下になった時点で<br>指値(890円)に訂正", (900.0, "以下", "指値(890円)"))):
+            with self.subTest(text=text):
+                self.load(orders_page(oco + self.condition_row(text), 1))
+                order = self.read(read_orders)[0]
+                self.assertEqual((order.trigger_price, order.trigger_direction, order.triggered_order), expected)
+
+    def test_an_unknown_condition_text_gives_no_trigger_values(self):
+        oco = order_rows(kind="OCO<br>注文")
+        for text in ("現在値が900円になった時点で成行に訂正", "現在値が9,00円以下になった時点で成行に訂正",
+                     "前日終値が900円以下になった時点で成行に訂正", "現在値が900円以下になった時点で成行に訂正済み",
+                     "現在値が900円以下になった時点で成行に訂正 現在値が950円以上になった時点で成行に訂正"):
+            with self.subTest(text=text):
+                self.load(orders_page(oco + self.condition_row(text), 1))
+                order = self.read(read_orders)[0]
+                self.assertEqual((order.trigger_price, order.trigger_direction, order.triggered_order), (None, None, None))
+                self.assertTrue(order.condition_detail)
+
+    def test_condition_rows_must_fit_the_order_type(self):
+        stop = order_rows(kind="逆指値<br>注文", condition="-", price="-<br>1,200")
+        oco = order_rows(kind="OCO<br>注文")
+        for name, html, count in (("stop without its row", stop, 1), ("oco without its row", oco + order_rows(), 2),
+                                  ("normal order with a row", order_rows() + self.condition_row(), 1),
+                                  ("two rows", oco + self.condition_row() + self.condition_row(), 1),
+                                  ("empty row", oco + self.condition_row(""), 1),
+                                  ("not surveyed type", order_rows(kind="IFDOCO<br>注文") + self.condition_row(), 1),
+                                  ("no price on a normal order", order_rows(condition="-", price="-<br>1,200"), 1),
+                                  ("count differs", oco + self.condition_row(), 2)):
+            with self.subTest(name), self.assertRaises(InquiryError):
+                self.load(orders_page(html, count))
+                self.read(read_orders)
+
     def test_stock_stops_if_the_inquiry_page_cannot_be_opened(self):
         stock = object.__new__(STOCK)
         stock.driver = Mock()
