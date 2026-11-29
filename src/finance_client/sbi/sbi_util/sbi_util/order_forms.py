@@ -4,6 +4,7 @@
 # confirmation" has been unticked. Nothing is pressed on the confirmation screen. Any difference
 # from the surveyed screens raises OrderFormError instead of guessing.
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import datetime
 from decimal import Decimal
@@ -32,7 +33,7 @@ class OrderFormError(OperationRecoveryError):
 
 
 class UnverifiedConfirmation(OrderFormError):
-    """The confirmation screen was reached, but its items cannot be compared with the request yet."""
+    """The confirmation screen is shown, but it could not be verified against the request."""
 
 
 @dataclass(frozen=True)
@@ -41,9 +42,9 @@ class PreparedOrder:
 
     code: str
     side: str
-    order_type: str  # "逆指値" or "OCO"
+    order_type: str  # "逆指値", "OCO" or "IFDOCO"
     quantity: int  # shares
-    rows: dict  # the confirmation table, label -> text, without spaces
+    rows: dict  # the confirmation table, label -> text, without spaces; IFDOCO labels start with "IFD1/" or "IFD2/"
 
 
 def _price(value, name):
@@ -178,7 +179,17 @@ class _Form:
             return normalize(f"注文確認({side})") in headings
 
         _wait(self.driver, arrived, self.timeout, "The confirmation screen was not shown; check the form for an error message")
-        return _confirmation_rows(self.driver)
+
+
+@contextmanager
+def _on_confirmation():
+    """Report every failure from here on as one which leaves the confirmation screen open."""
+    try:
+        yield
+    except OrderFormError as error:
+        raise UnverifiedConfirmation(str(error)) from None
+    except exceptions.WebDriverException as error:
+        raise UnverifiedConfirmation(f"The confirmation screen could not be read: {type(error).__name__}") from None
 
 
 def _date(text):
@@ -193,17 +204,25 @@ def _date(text):
 
 
 def _confirmation_rows(driver):
+    """Read the confirmation table. A row with a label only ("IFD1", "IFD2") starts a section."""
     # The innermost table whose heading is "ご注文内容"; the page nests it in layout tables.
     tables = driver.find_elements(By.XPATH, "//b[normalize-space()='ご注文内容']/ancestor::table[1]")
     tables = [table for table in tables if table.is_displayed()]
     if len(tables) != 1:
         raise OrderFormError("The confirmation table is not the surveyed one")
-    rows = {}
-    for row in tables[0].find_elements(By.XPATH, "./tbody/tr[th and td]"):
+    rows, sections = {}, []
+    for row in tables[0].find_elements(By.XPATH, "./tbody/tr[th]"):
         label = normalize(row.find_element(By.XPATH, "./th").text)
-        if label in rows:
-            raise OrderFormError("A label appears twice on the confirmation screen")
-        rows[label] = normalize(row.find_element(By.XPATH, "./td").text)
+        values = row.find_elements(By.XPATH, "./td")
+        if not values:
+            if label != f"IFD{len(sections) + 1}" or len(sections) >= 2:
+                raise OrderFormError("The sections of the confirmation table are not the surveyed ones")
+            sections.append(label)
+            continue
+        key = f"{sections[-1]}/{label}" if sections else label
+        if len(values) != 1 or key in rows:
+            raise OrderFormError("A confirmation row is not the surveyed one or appears twice")
+        rows[key] = normalize(values[0].text)
     return rows
 
 
@@ -238,6 +257,38 @@ def _verify_stop(text, trigger, limit):
     wrong = any(condition in after for condition in ("不成", "引", "寄"))
     if wrong or (limit is None and "成行" not in after) or (limit is not None and (_numbers(after) != [limit] or "成行" in after)):
         raise OrderFormError("The confirmation shows another order after the stop")
+
+
+def _verify_order_type(rows, order_type):
+    # The order type is the first row of the table (labelled "注文種別" on the IFDOCO confirmation).
+    if next(iter(rows.values()), None) != order_type:
+        raise OrderFormError(f"The order type row of the confirmation does not show {order_type}")
+
+
+def _verify_oco(rows, section, profit, trigger, limit):
+    if _row(rows, f"{section}OCO1(指値)/執行条件") != "指値":
+        raise OrderFormError("The confirmation shows another execution condition for the take profit order")
+    if _numbers(_row(rows, f"{section}OCO1(指値)/価格")) != [profit]:
+        raise OrderFormError("The confirmation shows another take profit price")
+    _verify_stop(_row(rows, f"{section}OCO2(逆指値)/条件"), trigger, limit)
+
+
+def _verify_ifdoco(rows, code, quantity, buy, profit, trigger, limit, expires_on):
+    _verify_order_type(rows, "IFDOCO注文")
+    first = {label[len("IFD1/"):]: value for label, value in rows.items() if label.startswith("IFD1/")}
+    _verify_common(first, code, "現物買", quantity, None)
+    if _row(first, "市場") != "東証" or _row(rows, "IFD2/取引") != "現物売":
+        raise OrderFormError("The confirmation shows another market or sell side")
+    if _row(first, "執行条件") != ("成行" if buy is None else "指値"):
+        raise OrderFormError("The confirmation shows another method for the buy order")
+    # A market order must show no price at all; a limit order exactly the requested one.
+    if _numbers(_row(first, "価格")) != ([] if buy is None else [buy]):
+        raise OrderFormError("The confirmation shows another buy price")
+    for section in ("IFD1/", "IFD2/"):
+        period = _row(rows, f"{section}期間")
+        if (period != "当日注文") if expires_on is None else (_date(period) != expires_on):
+            raise OrderFormError("The confirmation shows another period")
+    _verify_oco(rows, "IFD2/", profit, trigger, limit)
 
 
 def open_sell_page(driver, code, quantity, timeout=20):
@@ -283,13 +334,15 @@ def prepare_stop_sell(driver, password, code, quantity, trigger_price, limit_pri
         if limit is not None:
             form.text("gsn_input_price", _plain(limit))
         form.period(expires_on)
-        rows = form.to_confirmation(password, "現物売")
-        _verify_common(rows, code, "現物売", quantity, expires_on)
-        # The stop confirmation has not been surveyed, so its labels are not relied on.
-        conditions = [text for text in rows.values() if "現在値が" in text]
-        if len(conditions) != 1:
-            raise OrderFormError("The confirmation does not show one stop condition")
-        _verify_stop(conditions[0], trigger, limit)
+        form.to_confirmation(password, "現物売")
+        with _on_confirmation():
+            rows = _confirmation_rows(driver)
+            _verify_common(rows, code, "現物売", quantity, expires_on)
+            # The stop confirmation has not been surveyed, so its labels are not relied on.
+            conditions = [text for text in rows.values() if "現在値が" in text]
+            if len(conditions) != 1:
+                raise OrderFormError("The confirmation does not show one stop condition")
+            _verify_stop(conditions[0], trigger, limit)
     except exceptions.WebDriverException as error:
         raise OrderFormError(f"The form could not be prepared: {type(error).__name__}") from None
     return PreparedOrder(code, "現物売", "逆指値", quantity, rows)
@@ -313,16 +366,12 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
         if limit is not None:
             form.text("oco2_gsn_input_price", _plain(limit))
         form.period(expires_on)
-        rows = form.to_confirmation(password, "現物売")
-        _verify_common(rows, code, "現物売", quantity, expires_on)
-        # As surveyed, the order type is the first row of the table; its label has not been recorded.
-        if next(iter(rows.values()), None) != "OCO注文":
-            raise OrderFormError("The order type row of the confirmation does not show an OCO order")
-        if _row(rows, "OCO1(指値)/執行条件") != "指値":
-            raise OrderFormError("The confirmation shows another execution condition for the take profit order")
-        if _numbers(_row(rows, "OCO1(指値)/価格")) != [profit]:
-            raise OrderFormError("The confirmation shows another take profit price")
-        _verify_stop(_row(rows, "OCO2(逆指値)/条件"), trigger, limit)
+        form.to_confirmation(password, "現物売")
+        with _on_confirmation():
+            rows = _confirmation_rows(driver)
+            _verify_common(rows, code, "現物売", quantity, expires_on)
+            _verify_order_type(rows, "OCO注文")
+            _verify_oco(rows, "", profit, trigger, limit)
     except exceptions.WebDriverException as error:
         raise OrderFormError(f"The form could not be prepared: {type(error).__name__}") from None
     return PreparedOrder(code, "現物売", "OCO", quantity, rows)
@@ -330,10 +379,9 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
 
 def prepare_buy_ifdoco(driver, password, code, quantity, take_profit, stop_trigger, limit_price=None, stop_limit=None,
                        expires_on=None, timeout=20):
-    """On the buy page, fill a buy with a sell OCO up to the confirmation screen, then raise UnverifiedConfirmation."""
-    # The IFDOCO confirmation has not been surveyed: which rows hold the buy method, its price and the take profit
-    # is unknown, so success cannot be claimed. If the period spans a rights date, the OCO may also not be placed
-    # after the buy is executed; callers must check for the stop order afterwards.
+    """On the buy page, prepare a buy (market, or limit_price) which places a sell OCO when it is executed."""
+    # If the period spans a rights date, the OCO may not be placed after the buy is executed: callers must
+    # check for the stop order afterwards.
     _check_request(code, quantity, expires_on)
     profit, trigger = _price(take_profit, "take_profit"), _price(stop_trigger, "stop_trigger")
     buy = None if limit_price is None else _price(limit_price, "limit_price")
@@ -356,6 +404,9 @@ def prepare_buy_ifdoco(driver, password, code, quantity, take_profit, stop_trigg
             form.text("doneoco2_gsn_input_price", _plain(limit))
         form.period(expires_on)
         form.to_confirmation(password, "現物買")
+        with _on_confirmation():
+            rows = _confirmation_rows(driver)
+            _verify_ifdoco(rows, code, quantity, buy, profit, trigger, limit, expires_on)
     except exceptions.WebDriverException as error:
         raise OrderFormError(f"The form could not be prepared: {type(error).__name__}") from None
-    raise UnverifiedConfirmation("The IFDOCO confirmation screen is shown, but it cannot be verified yet; no order was placed")
+    return PreparedOrder(code, "現物買", "IFDOCO", quantity, rows)

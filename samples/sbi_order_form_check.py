@@ -54,8 +54,9 @@ def prepare(stock, args, report=print):
         else:
             result = stock.place_buy_ifdoco(args.code, args.quantity, args.take_profit, args.stop, args.price, args.stop_limit,
                                             args.expires, submit=False)
-    except UnverifiedConfirmation:  # a kind of OrderFormError, but the confirmation screen is left open
+    except UnverifiedConfirmation as error:  # a kind of OrderFormError, but the confirmation screen is left open
         report("確認画面まで進みましたが、内容は照合していません。発注していません。")
+        report(f"理由: {error}")
         report("ブラウザーは確認画面のままです。「注文発注」は押さないでください（押すと実際に発注されます）。")
         return False
     except OrderFormError as error:

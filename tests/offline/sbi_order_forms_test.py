@@ -12,7 +12,7 @@ from selenium import webdriver
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/finance_client/sbi/sbi_util"))
 from sbi_util import order_forms  # noqa: E402
-from sbi_util.order_forms import OrderFormError, prepare_buy_ifdoco, prepare_oco_sell, prepare_stop_sell  # noqa: E402
+from sbi_util.order_forms import OrderFormError, UnverifiedConfirmation, prepare_buy_ifdoco, prepare_oco_sell, prepare_stop_sell  # noqa: E402
 from sbi_util.rpa import STOCK  # noqa: E402
 from sbi_util.selenium_recovery import ActionOutcomeUnknown  # noqa: E402
 
@@ -96,15 +96,19 @@ document.getElementById('botton1').onclick = () => {
       ['OCO1(指値)/<br>執行条件', '指値']);
     rows.unshift(['表示名は未確認', 'OCO注文']);
   } else {
-    rows.push(['期間', until('ifoco_selected_limit_in', 'ifoco_limit_in')], ['株数', value('ifdoco_input_quantity') + ' 株'],
-      ['IFD1/価格', checked('nariyuki_ifdoco_u') ? '成行' : value('ifoco_input_price') + ' 円'],
-      ['IFD2 OCO1/価格', value('doneoco1_input_price') + ' 円'],
-      ['IFD2 OCO2/条件', '現在値が' + value('doneoco2_input_trigger_price') + '円以下になった時点で'
-        + after('nariyuki_ifdoco', 'doneoco2_gsn_input_price') + 'に訂正'],
-      ['預り区分', selected('ifdoco_hitokutei_trade_kbn').value === '0' ? '特定預り' : '一般預り']);
+    const day = (radio, select) => selected(radio).parentElement.textContent.trim() === '当日中' ? '当日注文' : until(radio, select);
+    const market = checked('nariyuki_ifdoco_u');
+    rows.length = 0;
+    rows.push(['表示名は未確認', 'IFDOCO注文'], ['IFD1'], ['取引', window.side], ['銘柄コード', window.code], ['銘柄', '架空商事'],
+      ['市場', '東証'], ['期間', day('ifoco_selected_limit_in', 'ifoco_limit_in')], ['株数', value('ifdoco_input_quantity') + ' 株'],
+      ['執行条件', market ? '成行' : '指値'], ['価格', market ? '--' : value('ifoco_input_price') + ' 円'],
+      ['預り区分', selected('ifdoco_hitokutei_trade_kbn').value === '0' ? '特定預り' : '一般預り'],
+      ['IFD2'], ['取引', '現物売'], ['OCO1(指値)/<br>執行条件', '指値'], ['OCO1(指値)/<br>価格', value('doneoco1_input_price') + ' 円'],
+      ['OCO2(逆指値)/<br>条件', '現在値が' + value('doneoco2_input_trigger_price') + '円以下になった時点で'
+        + after('nariyuki_ifdoco', 'doneoco2_gsn_input_price') + 'に訂正'], ['期間', day('doneoco_selected_limit_in', 'doneoco_limit_in')]);
   }
   if (window.tamper) window.tamper(rows);
-  const table = rows.map(([k, v]) => '<tr><th><b>' + k + '</b></th><td>' + v + '</td></tr>').join('');
+  const table = rows.map(([k, v]) => '<tr><th><b>' + k + '</b></th>' + (v === undefined ? '' : '<td>' + v + '</td>') + '</tr>').join('');
   document.querySelector('main').innerHTML = '<h2>' + (window.heading || '注文確認(' + window.side + ')') + '</h2>'
     + '<table><tbody><tr><td><table><thead><tr><th><b>ご注文内容</b></th></tr></thead><tbody>' + table
     + '</tbody></table></td></tr></tbody></table>'
@@ -175,16 +179,45 @@ class OrderFormTests(unittest.TestCase):
                 self.assertEqual(result.rows["条件"], f"現在値が900円以下になった時点で{after}で執行")
                 self.assertEqual(self.state(), [1, False])
 
-    def test_buy_ifdoco_reaches_the_confirmation_but_is_not_reported_as_prepared(self):
-        for limit, change in ((1000, ""), (None, ""), (None, "rows[4][1] = '1000円';")):
-            with self.subTest(limit=limit, change=change):
-                self.load_buy(setup=f"window.tamper = rows => {{ {change} }};")
-                with self.assertRaisesRegex(OrderFormError, "cannot be verified"):
-                    prepare_buy_ifdoco(self.browser, TYPED_ON_THE_FORM, "1111", 100, take_profit=1300, stop_trigger=900,
-                                       limit_price=limit, expires_on=EXPIRY, timeout=2)
+    def ifdoco(self, **kwargs):
+        arguments = dict(code="1111", quantity=100, take_profit=1300, stop_trigger=900, limit_price=1000, expires_on=EXPIRY)
+        arguments.update(kwargs)
+        return prepare_buy_ifdoco(self.browser, TYPED_ON_THE_FORM, timeout=2, **arguments)
+
+    def test_buy_ifdoco_is_verified_item_by_item(self):
+        for limit, expires, method, price, period in ((1000, EXPIRY, "指値", "1000円", "26/12/18"),
+                                                      (None, None, "成行", "--", "当日注文")):
+            with self.subTest(limit=limit):
+                self.load_buy()
+                result = self.ifdoco(limit_price=limit, expires_on=expires)
+                self.assertEqual(result.order_type, "IFDOCO")
+                self.assertEqual((result.rows["IFD1/執行条件"], result.rows["IFD1/価格"], result.rows["IFD2/期間"]),
+                                 (method, price, period))
+                self.assertEqual(result.rows["IFD2/OCO1(指値)/価格"], "1300円")
                 self.assertEqual(self.state(), [1, False])
-                self.assertEqual(self.browser.execute_script(
-                    "return document.querySelector('h2').textContent"), "注文確認(現物買)")
+
+    def test_an_ifdoco_confirmation_which_differs_from_the_request_is_unverified(self):
+        changes = {"order type": "rows[0][1] = 'OCO注文'", "buy side": "rows[2][1] = '現物売'", "code": "rows[3][1] = '2222'",
+                   "market": "rows[5][1] = 'PTS'", "buy period": "rows[6][1] = '当日注文'", "shares": "rows[7][1] = '1000 株'",
+                   "buy method": "rows[8][1] = '成行'", "buy price": "rows[9][1] = '1300 円'", "account": "rows[10][1] = '一般預り'",
+                   "sell side": "rows[12][1] = '現物買'", "take profit condition": "rows[13][1] = '不成'",
+                   "take profit price": "rows[14][1] = '1000 円'", "trigger": "rows[15][1] = rows[15][1].replace('900', '90')",
+                   "direction": "rows[15][1] = rows[15][1].replace('以下', '以上')", "sell period": "rows[16][1] = '26/12/01'",
+                   "no second section": "rows.splice(11, 1)", "another section": "rows.splice(11, 0, ['IFD3'])",
+                   "missing buy price": "rows.splice(9, 1)"}
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.load_buy(setup=f"window.tamper = rows => {{ {change}; }};")
+                with self.assertRaises(UnverifiedConfirmation):
+                    self.ifdoco()
+                self.assertEqual(self.state(), [1, False])
+
+    def test_a_market_ifdoco_rejects_a_price_or_a_limit_condition(self):
+        for change in ("rows[8][1] = '指値'", "rows[9][1] = '1000 円'", "rows[6][1] = '26/12/18'"):
+            with self.subTest(change=change):
+                self.load_buy(setup=f"window.tamper = rows => {{ {change}; }};")
+                with self.assertRaises(UnverifiedConfirmation):
+                    self.ifdoco(limit_price=None, expires_on=None)
 
     def test_a_preselected_confirmation_skip_is_unticked_before_continuing(self):
         self.load(skip_checked=True, setup="document.getElementById('botton2').style.display = '';")
@@ -247,7 +280,7 @@ class OrderFormTests(unittest.TestCase):
                              ("conditional stop limit", "rows[6][1] = rows[6][1].replace('成行に', '引成に')")):
             with self.subTest(name):
                 self.load(setup=f"window.tamper = rows => {{ {change}; }};")
-                with self.assertRaises(OrderFormError):
+                with self.assertRaises(UnverifiedConfirmation):
                     self.oco()
                 self.assertEqual(self.state(), [1, False])
 
