@@ -84,19 +84,20 @@ document.getElementById('botton1').onclick = () => {
   const kind = document.querySelector('a[name=stocktype].md-l-current').id.replace('stocktype_', '');
   const after = (market, price) => checked(market) ? '成行' : value(price) + '円';
   const rows = [['取引', window.side], ['銘柄コード', window.code]];
+  const day = (radio, select) => selected(radio).parentElement.textContent.trim() === '当日中' ? '当日注文' : until(radio, select);
   if (kind === 'normal') {
-    rows.push(['期間', until('selected_limit_in', 'limit_in')], ['株数', value('input_quantity') + ' 株'],
+    rows.push(['期間', day('selected_limit_in', 'limit_in')], ['株数', value('input_quantity') + ' 株'],
       ['条件', '現在値が' + value('input_trigger_price') + '円以下になった時点で' + after('gyakusashine_nariyuki', 'gsn_input_price') + 'で執行'],
-      ['預り区分', '特定預り']);
+      ['預り区分', '特定預り'], ['市場', '東証']);
+    rows.unshift(['表示名は未確認', '逆指値注文']);
   } else if (kind === 'oco') {
-    rows.push(['期間', until('oco_selected_limit_in', 'oco_limit_in')], ['株数', value('oco_input_quantity') + ' 株'],
+    rows.push(['期間', day('oco_selected_limit_in', 'oco_limit_in')], ['株数', value('oco_input_quantity') + ' 株'],
       ['OCO1(指値)/<br>価格', value('oco1_input_price') + ' 円'],
       ['OCO2(逆指値)/<br>条件', '現在値が' + value('oco2_input_trigger_price') + '円以下になった時点で'
         + after('nariyuki_oco', 'oco2_gsn_input_price') + 'に訂正'], ['預り区分', '特定預り'],
-      ['OCO1(指値)/<br>執行条件', '指値']);
+      ['OCO1(指値)/<br>執行条件', '指値'], ['市場', '東証']);
     rows.unshift(['表示名は未確認', 'OCO注文']);
   } else {
-    const day = (radio, select) => selected(radio).parentElement.textContent.trim() === '当日中' ? '当日注文' : until(radio, select);
     const market = checked('nariyuki_ifdoco_u');
     rows.length = 0;
     rows.push(['表示名は未確認', 'IFDOCO注文'], ['IFD1'], ['取引', window.side], ['銘柄コード', window.code], ['銘柄', '架空商事'],
@@ -277,18 +278,42 @@ class OrderFormTests(unittest.TestCase):
                              ("no order type", "rows.splice(0, 1)"),
                              ("order type only in another row", "rows.splice(0, 1); rows.push(['備考', 'OCO注文'])"),
                              ("execution condition", "rows[8][1] = '不成'"), ("no execution condition", "rows.splice(8, 1)"),
-                             ("conditional stop limit", "rows[6][1] = rows[6][1].replace('成行に', '引成に')")):
+                             ("conditional stop limit", "rows[6][1] = rows[6][1].replace('成行に', '引成に')"),
+                             ("market", "rows[9][1] = 'PTS'"), ("no market", "rows.splice(9, 1)")):
             with self.subTest(name):
                 self.load(setup=f"window.tamper = rows => {{ {change}; }};")
                 with self.assertRaises(UnverifiedConfirmation):
                     self.oco()
                 self.assertEqual(self.state(), [1, False])
 
+    def stop(self, **kwargs):
+        arguments = dict(code="1111", quantity=100, trigger_price=900, expires_on=EXPIRY)
+        arguments.update(kwargs)
+        return prepare_stop_sell(self.browser, TYPED_ON_THE_FORM, timeout=2, **arguments)
+
+    def test_a_today_only_request_is_unverified_if_a_date_is_shown(self):
+        for name, prepare in (("oco", self.oco), ("stop", self.stop)):
+            with self.subTest(name):
+                self.load(setup="window.tamper = rows => { rows[3][1] = '26/12/18'; };")
+                with self.assertRaises(UnverifiedConfirmation):
+                    prepare(expires_on=None)
+                self.assertEqual(self.state(), [1, False])
+
+    def test_a_stop_confirmation_which_differs_from_the_request_is_an_error(self):
+        for name, change in (("order type", "rows[0][1] = 'OCO注文'"), ("expiry", "rows[3][1] = '26/12/01'"),
+                             ("shares", "rows[4][1] = '1000 株'"), ("market", "rows[7][1] = 'PTS'"),
+                             ("two conditions", "rows.push(['備考', rows[5][1]])")):
+            with self.subTest(name):
+                self.load(setup=f"window.tamper = rows => {{ {change}; }};")
+                with self.assertRaises(UnverifiedConfirmation):
+                    self.stop()
+                self.assertEqual(self.state(), [1, False])
+
     def test_an_unrequested_execution_condition_after_the_stop_is_an_error(self):
         for condition in ("不成", "引指", "寄指"):
             with self.subTest(condition=condition):
                 self.load(setup="window.tamper = rows => {"
-                          f" rows[4][1] = rows[4][1].replace('890円', '890円({condition})'); }};")
+                          f" rows[5][1] = rows[5][1].replace('890円', '890円({condition})'); }};")
                 with self.assertRaises(OrderFormError):
                     prepare_stop_sell(self.browser, TYPED_ON_THE_FORM, "1111", 100, 900, limit_price=890, expires_on=EXPIRY,
                                       timeout=2)

@@ -1,0 +1,207 @@
+"""After one manual login, check the SBI inquiries and dry runs and save the screens. No order is placed or changed."""
+
+# What it presses: the menu links used by the inquiries, the "訂正" link of listed orders (it only opens the
+# input screen), and for --sell-code the sell link and the link to the confirmation screen. It never presses a
+# button which places, changes or cancels an order. The printed summary holds no account values.
+
+import argparse
+from collections import Counter
+import math
+from pathlib import Path
+import re
+import sys
+
+from selenium.common import exceptions
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+
+
+ROOT = Path(__file__).resolve().parents[1]
+# Use this checkout, even when another one is installed in editable mode.
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "samples"))
+
+from finance_client.sbi.sbi_util.sbi_util.env import load_sbi_env  # noqa: E402
+from finance_client.sbi.sbi_util.sbi_util.inquiry import Holding, InquiryError, Order  # noqa: E402,F401
+from finance_client.sbi.sbi_util.sbi_util.order_forms import OrderFormError, UnverifiedConfirmation, read_confirmation  # noqa: E402
+from finance_client.sbi.sbi_util.sbi_util.read_recovery import normalize  # noqa: E402
+from finance_client.sbi.sbi_util.sbi_util.rpa import STOCK  # noqa: E402
+from finance_client.sbi.sbi_util.sbi_util.screen_survey import capture  # noqa: E402
+from sbi_screen_survey import save  # noqa: E402
+
+
+_MODIFY_NAMES = {"通常注文": "modify_normal", "逆指値注文": "modify_stop", "OCO注文": "modify_oco"}
+_ACCOUNT = "特定預り"
+
+
+def masked(text):
+    """Hide every number, e.g. prices, of a text which is otherwise public wording."""
+    return re.sub(r"[0-9][0-9,.]*", "#", str(text))
+
+
+def _modify_links(driver):
+    links = driver.find_elements(By.XPATH, "//table[contains(@class,'seeds-complex-table')]/tbody/tr/td//a[normalize-space()='訂正']")
+    return [link for link in links if link.is_displayed()]
+
+
+def open_modify_screens(driver, reopen, snapshot, timeout=20):
+    """From the shown order inquiry, open the modification input of one order of each type and save it.
+
+    Only "訂正" links inside the order table are pressed, and nothing on the screens they open.
+    reopen() must show the order inquiry again. Returns the names of the saved screens.
+    """
+    saved = []
+    try:
+        count = len(_modify_links(driver))
+        moved = False
+        for index in range(count):
+            if moved:
+                if not reopen():
+                    raise InquiryError("The order inquiry could not be shown again")
+                moved = False
+            links = WebDriverWait(driver, timeout).until(lambda browser: _modify_links(browser))
+            if len(links) != count:
+                raise InquiryError("The order list changed while its screens were being saved")
+            kind = normalize(links[index].find_element(By.XPATH, "./ancestor::tr[1]/td[3]").text)
+            name = _MODIFY_NAMES.get(kind, "modify_ifdoco" if "IFD" in kind else "modify_other")
+            if name in saved:
+                continue
+            links[index].click()
+            moved = True
+            WebDriverWait(driver, timeout, ignored_exceptions=(exceptions.StaleElementReferenceException,)).until(
+                lambda browser: any(normalize(h.text) == "注文訂正" for h in browser.find_elements(By.TAG_NAME, "h2")))
+            snapshot(name)
+            saved.append(name)
+        if moved:  # don't leave the browser on an input screen
+            reopen()
+    except exceptions.WebDriverException as error:
+        raise InquiryError(f"A modification screen could not be opened: {type(error).__name__}") from None
+    return saved
+
+
+def _attempt(report, label, action):
+    """Run a step and report its failure. Returns (succeeded, result)."""
+    try:
+        return True, action()
+    except (InquiryError, OrderFormError) as error:  # these messages hold no account values
+        report(f"{label}: 失敗: {error}")
+    except Exception as error:  # messages from the browser may contain account data
+        report(f"{label}: 失敗: {type(error).__name__}")
+    return False, None
+
+
+def _report_orders(report, orders):
+    report(f"注文照会: 成功 {len(orders)}件")
+    for item in orders:
+        line = f"  {item.order_type} / {item.side} / {item.status}"
+        if item.condition_detail is not None:
+            line += f" / 条件の行: {masked(item.condition_detail)} / 発動価格の読取: {'可' if item.trigger_price is not None else '不可'}"
+        report(line)
+
+
+def _dry_runs(stock, args, holdings, report, snapshot, confirmation):
+    matching = [item for item in holdings or [] if item.code == args.sell_code and item.account == _ACCOUNT]
+    if len(matching) != 1:
+        report("発注準備: 実行しません。指定した銘柄の特定預りの保有を1件確認できませんでした。")
+        return False
+    price = matching[0].current_price
+    step = 10 if price >= 1000 else 1  # whole multiples which are valid price ticks
+    stop = math.floor(price * 0.93 / step) * step
+    profit = math.ceil(price * 1.07 / step) * step
+    if stop <= 0:
+        report("発注準備: 実行しません。株価が低すぎて確認用の価格を作れません。")
+        return False
+    succeeded = True
+    runs = (("逆指値の売り", "stop_confirm", lambda: stock.place_stop_sell(args.sell_code, args.quantity, stop, submit=False)),
+            ("OCOの売り", "oco_confirm", lambda: stock.place_oco_sell(args.sell_code, args.quantity, profit, stop, submit=False)))
+    for label, name, run in runs:
+        try:
+            run()
+            report(f"{label}の準備: 確認画面の照合に成功（発注していません）")
+        except UnverifiedConfirmation as error:
+            succeeded = False
+            report(f"{label}の準備: 確認画面まで到達、未照合（発注していません）: {error}")
+            read, rows = _attempt(report, "  確認画面の読取", confirmation)
+            if read:
+                report("  項目: " + " / ".join(rows))
+                for key, value in rows.items():
+                    if "現在値が" in value:
+                        report(f"  {key}: {masked(value)}")
+        except OrderFormError as error:
+            succeeded = False
+            report(f"{label}の準備: 中止（発注していません）: {error}")
+        except Exception as error:
+            succeeded = False
+            report(f"{label}の準備: 失敗: {type(error).__name__}。注文照会で注文の有無を確認してください。")
+        _attempt(report, f"{label}の画面の保存", lambda: snapshot(name))
+    return succeeded
+
+
+def run(stock, args, report, snapshot, modify, confirmation):
+    """Run every step, continuing after a failure. Returns True if all of them succeeded."""
+    read_holdings_ok, holdings = _attempt(report, "保有照会", stock.list_holdings)
+    if read_holdings_ok:
+        report(f"保有照会: 成功 {len(holdings)}件")
+    succeeded = read_holdings_ok & _attempt(report, "保有画面の保存", lambda: snapshot("holdings"))[0]
+
+    read_orders_ok, orders = _attempt(report, "注文照会", stock.list_orders)
+    if read_orders_ok:
+        _report_orders(report, orders)
+    saved, _ = _attempt(report, "注文照会画面の保存", lambda: snapshot("orders"))
+    opened, names = _attempt(report, "訂正画面の保存", modify)
+    if opened:
+        report("訂正画面の保存: " + (", ".join(names) if names else "なし（表示中の一覧に訂正できる注文がありません）"))
+    succeeded &= read_orders_ok & saved & opened
+
+    if not args.sell_code:
+        report("発注準備: --sell-code がないため実行していません。")
+        return bool(succeeded)
+    succeeded &= _dry_runs(stock, args, holdings, report, snapshot, confirmation)
+    # Leave the confirmation screen, and make sure that no order appeared, disappeared or changed.
+    read_after, after = _attempt(report, "実行後の注文照会", stock.list_orders)
+    _attempt(report, "実行後の画面の保存", lambda: snapshot("orders_after"))
+    if not (read_orders_ok and read_after):
+        report("実行の前後の比較ができません。注文照会の画面で、意図しない注文がないか確認してください。")
+        return False
+    # Every field of an Order is compared (none holds a moving market price); the order of the rows is not.
+    if Counter(orders) != Counter(after):
+        report("注意: 注文の一覧か内容が変わりました。注文照会の画面で内容を確認してください。")
+        return False
+    report("注文の一覧と内容は実行の前後で変わっていません。")
+    return bool(succeeded)
+
+
+def parse(argv=None):
+    parser = argparse.ArgumentParser(description="手動ログイン後に、照会・画面の保存・発注準備の確認をまとめて実行します（発注しません）")
+    parser.add_argument("--env-file", help="Chromeの設定と取引パスワードを読む.env")
+    parser.add_argument("--sell-code", help="逆指値とOCOの売りを確認画面まで準備する保有銘柄のコード。省略すると準備しません")
+    parser.add_argument("--quantity", type=int, default=100, help="発注準備の株数（既定100）")
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse()
+    if args.env_file:
+        if not Path(args.env_file).is_file():
+            sys.exit("--env-file のファイルがありません")
+        load_sbi_env(args.env_file)
+    directory = ROOT / "logs" / "sbi_screen_survey"
+    stock = STOCK(read_only=not args.sell_code, auto_login=False)
+    try:
+        input("開いたChromeで手動でログインし、ログイン後の画面が表示されたらEnter: ")
+        driver = getattr(stock.driver, "raw_driver", stock.driver)
+        succeeded = run(stock, args, report=print,
+                        snapshot=lambda name: save(directory, f"{name}_auto", capture(driver)),
+                        modify=lambda: open_modify_screens(driver, stock.open_ordered_position_page,
+                                                           lambda name: save(directory, f"{name}_auto", capture(driver))),
+                        confirmation=lambda: read_confirmation(driver))
+        print(f"画面の構造の保存先: {directory}")
+        input("Enterで終了します。画面の発注・訂正・取消のボタンは押さないでください: ")
+    finally:
+        stock.driver.quit()
+        del stock.driver
+    sys.exit(0 if succeeded else 1)
+
+
+if __name__ == "__main__":
+    main()

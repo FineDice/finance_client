@@ -226,6 +226,11 @@ def _confirmation_rows(driver):
     return rows
 
 
+def read_confirmation(driver):
+    """Return the rows of the shown confirmation screen, label -> text. Used to examine an unverified one."""
+    return _confirmation_rows(driver)
+
+
 def _row(rows, label):
     if label not in rows:
         raise OrderFormError(f"The confirmation screen has no row {label}; the order was not verified")
@@ -236,15 +241,20 @@ def _numbers(text):
     return [Decimal(number.replace(",", "")) for number in _NUMBER.findall(text)]
 
 
-def _verify_common(rows, code, side, quantity, expires_on):
+def _verify_common(rows, code, side, quantity):
     if _row(rows, "取引") != side or _row(rows, "銘柄コード") != code:
         raise OrderFormError("The confirmation shows another security or side")
+    if _row(rows, "市場") != "東証":
+        raise OrderFormError("The confirmation shows another market")
     if _numbers(_row(rows, "株数")) != [Decimal(quantity)]:
         raise OrderFormError("The confirmation shows another number of shares")
     if _row(rows, "預り区分") != _ACCOUNT:
         raise OrderFormError("The confirmation shows another account")
-    if expires_on is not None and _date(_row(rows, "期間")) != expires_on:
-        raise OrderFormError("The confirmation shows another expiry date")
+
+
+def _verify_period(text, expires_on):
+    if (text != "当日注文") if expires_on is None else (_date(text) != expires_on):
+        raise OrderFormError("The confirmation shows another period")
 
 
 def _verify_stop(text, trigger, limit):
@@ -276,18 +286,16 @@ def _verify_oco(rows, section, profit, trigger, limit):
 def _verify_ifdoco(rows, code, quantity, buy, profit, trigger, limit, expires_on):
     _verify_order_type(rows, "IFDOCO注文")
     first = {label[len("IFD1/"):]: value for label, value in rows.items() if label.startswith("IFD1/")}
-    _verify_common(first, code, "現物買", quantity, None)
-    if _row(first, "市場") != "東証" or _row(rows, "IFD2/取引") != "現物売":
-        raise OrderFormError("The confirmation shows another market or sell side")
+    _verify_common(first, code, "現物買", quantity)
+    if _row(rows, "IFD2/取引") != "現物売":
+        raise OrderFormError("The confirmation shows another sell side")
     if _row(first, "執行条件") != ("成行" if buy is None else "指値"):
         raise OrderFormError("The confirmation shows another method for the buy order")
     # A market order must show no price at all; a limit order exactly the requested one.
     if _numbers(_row(first, "価格")) != ([] if buy is None else [buy]):
         raise OrderFormError("The confirmation shows another buy price")
     for section in ("IFD1/", "IFD2/"):
-        period = _row(rows, f"{section}期間")
-        if (period != "当日注文") if expires_on is None else (_date(period) != expires_on):
-            raise OrderFormError("The confirmation shows another period")
+        _verify_period(_row(rows, f"{section}期間"), expires_on)
     _verify_oco(rows, "IFD2/", profit, trigger, limit)
 
 
@@ -337,8 +345,10 @@ def prepare_stop_sell(driver, password, code, quantity, trigger_price, limit_pri
         form.to_confirmation(password, "現物売")
         with _on_confirmation():
             rows = _confirmation_rows(driver)
-            _verify_common(rows, code, "現物売", quantity, expires_on)
-            # The stop confirmation has not been surveyed, so its labels are not relied on.
+            _verify_order_type(rows, "逆指値注文")
+            _verify_common(rows, code, "現物売", quantity)
+            _verify_period(_row(rows, "期間"), expires_on)
+            # The label of the row with the condition is not relied on: exactly one row must hold it.
             conditions = [text for text in rows.values() if "現在値が" in text]
             if len(conditions) != 1:
                 raise OrderFormError("The confirmation does not show one stop condition")
@@ -369,8 +379,9 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
         form.to_confirmation(password, "現物売")
         with _on_confirmation():
             rows = _confirmation_rows(driver)
-            _verify_common(rows, code, "現物売", quantity, expires_on)
             _verify_order_type(rows, "OCO注文")
+            _verify_common(rows, code, "現物売", quantity)
+            _verify_period(_row(rows, "期間"), expires_on)
             _verify_oco(rows, "", profit, trigger, limit)
     except exceptions.WebDriverException as error:
         raise OrderFormError(f"The form could not be prepared: {type(error).__name__}") from None

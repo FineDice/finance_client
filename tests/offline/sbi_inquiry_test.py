@@ -201,6 +201,19 @@ class InquiryTests(unittest.TestCase):
                 self.assertEqual((order.trigger_price, order.trigger_direction, order.triggered_order), (None, None, None))
                 self.assertTrue(order.condition_detail)
 
+    def test_the_trigger_of_a_stop_order_is_read_from_its_condition_row(self):
+        stop = order_rows(kind="逆指値<br>注文", side="現物買", condition="-", price="-<br>1,200")
+        for text, expected in (("逆指値：現在値が900円以上になった時点で成行で執行", (900.0, "以上", "成行", None)),
+                               ("逆指値：現在値が 1,234.5 円以下になった時点で<br>成行で執行", (1234.5, "以下", "成行", None)),
+                               ("逆指値：現在値が900円以下になった時点で800円で執行", (900.0, "以下", "800円", 800.0)),
+                               ("現在値が900円以下になった時点で成行に訂正", (None, None, None, None)),
+                               ("現在値が900円以下になった時点で成行で執行済み", (None, None, None, None)),
+                               ("現在値が9,00円以下になった時点で成行で執行", (None, None, None, None))):
+            with self.subTest(text=text):
+                self.load(orders_page(stop + self.condition_row(text), 1))
+                order = self.read(read_orders)[0]
+                self.assertEqual((order.trigger_price, order.trigger_direction, order.triggered_order, order.triggered_price), expected)
+
     def test_condition_rows_must_fit_the_order_type(self):
         stop = order_rows(kind="逆指値<br>注文", condition="-", price="-<br>1,200")
         oco = order_rows(kind="OCO<br>注文")
