@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from dataclasses import fields, replace
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import quote
@@ -66,13 +67,34 @@ class RunTests(unittest.TestCase):
                 stock.place_stop_sell.assert_called_once_with("9999", 100, stop, submit=False)
                 stock.place_oco_sell.assert_called_once_with("9999", 100, profit, stop, submit=False)
                 self.assertEqual(self.snapshots, ["holdings", "orders", "stop_confirm", "oco_confirm", "orders_after"])
-                self.assertIn("注文の一覧は実行の前後で変わっていません", self.text())
+                self.assertIn("注文の一覧と内容は実行の前後で変わっていません", self.text())
 
     def test_a_changed_order_list_is_reported_loudly(self):
+        first, second = order("1", "通常注文"), order("2", "通常注文")
+        for name, before, after in (("new", [], [first]), ("gone", [first], []), ("replaced", [first], [second]),
+                                    ("listed twice", [first], [first, first])):
+            with self.subTest(name):
+                stock = client()
+                stock.list_orders.side_effect = [before, after]
+                self.assertFalse(self.run_check(stock, ["--sell-code", "9999"]))
+                self.assertIn("注文の一覧か内容が変わりました", self.text())
+                self.assertNotIn("変わっていません", self.text())
+
+    def test_a_change_in_any_field_of_a_listed_order_is_reported(self):
+        before = order("1", "OCO注文", "現在値が900円以下になった時点で800円に訂正")
+        for field in fields(Order):
+            with self.subTest(field.name):
+                stock = client()
+                stock.list_orders.side_effect = [[before], [replace(before, **{field.name: "changed"})]]
+                self.assertFalse(self.run_check(stock, ["--sell-code", "9999"]))
+                self.assertIn("注文の一覧か内容が変わりました", self.text())
+
+    def test_the_same_orders_in_another_row_order_are_unchanged(self):
+        first, second = order("1", "通常注文"), order("2", "通常注文")
         stock = client()
-        stock.list_orders.side_effect = [[], [order("2", "通常注文")]]
-        self.assertFalse(self.run_check(stock, ["--sell-code", "9999"]))
-        self.assertIn("注文の一覧が変わりました", self.text())
+        stock.list_orders.side_effect = [[first, second], [replace(second), replace(first)]]
+        self.assertTrue(self.run_check(stock, ["--sell-code", "9999"]))
+        self.assertIn("変わっていません", self.text())
 
     def test_the_order_list_is_not_called_unchanged_if_it_cannot_be_read(self):
         stock = client()

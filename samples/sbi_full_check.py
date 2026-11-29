@@ -5,6 +5,7 @@
 # button which places, changes or cancels an order. The printed summary holds no account values.
 
 import argparse
+from collections import Counter
 import math
 from pathlib import Path
 import re
@@ -156,16 +157,17 @@ def run(stock, args, report, snapshot, modify, confirmation):
         report("発注準備: --sell-code がないため実行していません。")
         return bool(succeeded)
     succeeded &= _dry_runs(stock, args, holdings, report, snapshot, confirmation)
-    # Leave the confirmation screen, and make sure that no order appeared or disappeared.
+    # Leave the confirmation screen, and make sure that no order appeared, disappeared or changed.
     read_after, after = _attempt(report, "実行後の注文照会", stock.list_orders)
     _attempt(report, "実行後の画面の保存", lambda: snapshot("orders_after"))
     if not (read_orders_ok and read_after):
         report("実行の前後の比較ができません。注文照会の画面で、意図しない注文がないか確認してください。")
         return False
-    if sorted(item.order_id for item in orders) != sorted(item.order_id for item in after):
-        report("注意: 注文の一覧が変わりました。注文照会の画面で内容を確認してください。")
+    # Every field of an Order is compared (none holds a moving market price); the order of the rows is not.
+    if Counter(orders) != Counter(after):
+        report("注意: 注文の一覧か内容が変わりました。注文照会の画面で内容を確認してください。")
         return False
-    report("注文の一覧は実行の前後で変わっていません。")
+    report("注文の一覧と内容は実行の前後で変わっていません。")
     return bool(succeeded)
 
 
