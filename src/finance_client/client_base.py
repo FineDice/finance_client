@@ -33,6 +33,9 @@ class ClientBase(metaclass=ABCMeta):
     # Whether get_ohlc should simulate limit/stop fills and TP/SL hits locally.
     # Live broker clients override this (see MT5Client).
     simulates_order_fills = True
+    # Whether get_ohlc advances the step index. Set by clients which have one (see CSVClient);
+    # get_ohlc(disable_step=True) turns it off temporarily.
+    auto_step_index = False
 
     def __init__(
         self,
@@ -1287,10 +1290,11 @@ class ClientBase(metaclass=ABCMeta):
                 )
             except Exception as e:
                 logger.error(f"Failed to get training data: {e}")
+                return pd.DataFrame()
             finally:
                 if disable_step:
                     self.auto_step_index = auto_step_index
-                return pd.DataFrame()
+            return ohlc_df
 
     # Need to implement in the actual client
 
