@@ -10,6 +10,7 @@ from uuid import uuid4
 from selenium import webdriver
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/finance_client/sbi/sbi_util"))
+from sbi_util.inquiry import read_orders  # noqa: E402
 from sbi_util.order_forms import OrderFormError, UnverifiedConfirmation  # noqa: E402
 from sbi_util.order_modify import prepare_oco_modification, prepare_stop_modification  # noqa: E402
 from sbi_util.rpa import STOCK  # noqa: E402
@@ -173,11 +174,17 @@ class OrderModifyTests(unittest.TestCase):
                 self.assertNotIsInstance(raised.exception, UnverifiedConfirmation)
                 self.assertEqual(self.state(), [[], False, None])
 
-    def test_an_order_which_triggers_upwards_is_not_opened(self):
-        self.load(setup="window.direction = '以上';")
-        with self.assertRaisesRegex(OrderFormError, "at or above"):
-            self.stop()
-        self.assertEqual(self.state(), [[], False, None])
+    def test_an_order_is_opened_only_if_it_is_read_as_triggering_at_or_below(self):
+        # "付近" is not a known condition: the order is listed, but its direction is not read.
+        for direction, read in (("以上", "以上"), ("付近", None)):
+            for name, order_id, action in (("stop", "101", self.stop), ("oco", "202", self.oco)):
+                with self.subTest(name, direction=direction):
+                    self.load(setup=f"window.direction = '{direction}';")
+                    listed = {order.order_id: order for order in read_orders(self.browser, 2)}
+                    self.assertEqual(listed[order_id].trigger_direction, read)
+                    with self.assertRaisesRegex(OrderFormError, "at or below"):
+                        action()
+                    self.assertEqual(self.state(), [[], False, None])
 
     def test_an_unreadable_order_list_opens_nothing(self):
         self.load(orders="[{id: '101', kind: 'IFDOCO注文', side: '現物売', shares: 100}]")

@@ -48,9 +48,10 @@ def _target(driver, order_id, order_type, timeout):
         raise OrderFormError(f"The order to modify is not a {order_type} on the {_SELL} side")
     if order.open_quantity <= 0:
         raise OrderFormError("The order has no open shares left to modify")
-    # The new prices mean "at or below"; an order known to trigger upwards is a different one.
-    if order.trigger_direction == "以上":
-        raise OrderFormError("The order triggers at or above its price; only stops at or below are modified")
+    # The new prices mean "at or below": an order which triggers upwards, or whose condition row could not be
+    # read (direction None), may be a different one.
+    if order.trigger_direction != "以下":
+        raise OrderFormError("Only orders whose listed condition is read as a stop at or below a price are modified")
     return order
 
 
