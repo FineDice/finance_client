@@ -134,11 +134,9 @@ def _check_order_id(order_id):
 
 
 def prepare_stop_modification(driver, password, order_id, trigger_price, limit_price=None, timeout=20):
-    """From the order inquiry, change a stop sell: at or below trigger_price, sell at the market or at limit_price.
-
-    The whole stop condition is replaced: limit_price=None changes a limit order to a market order.
-    Raises UnverifiedConfirmation if the confirmation screen is reached but does not match.
-    """
+    """From the order inquiry, change a stop sell: at or below trigger_price, sell at the market or at limit_price."""
+    # The whole stop condition is replaced: limit_price=None changes a limit order to a market order.
+    # Raises UnverifiedConfirmation if the confirmation screen is reached but does not match.
     _check_order_id(order_id)
     trigger = _price(trigger_price, "trigger_price")
     limit = None if limit_price is None else _price(limit_price, "limit_price")
@@ -165,11 +163,9 @@ def prepare_stop_modification(driver, password, order_id, trigger_price, limit_p
 
 
 def prepare_oco_modification(driver, password, order_id, take_profit, stop_trigger, stop_limit=None, timeout=20):
-    """From the order inquiry, change an OCO sell: the take profit limit and the whole stop condition.
-
-    All prices are replaced: stop_limit=None sells at the market after the trigger.
-    Raises UnverifiedConfirmation if the confirmation screen is reached but does not match.
-    """
+    """From the order inquiry, change an OCO sell: the take profit limit and the whole stop condition."""
+    # All prices are replaced: stop_limit=None sells at the market after the trigger.
+    # Raises UnverifiedConfirmation if the confirmation screen is reached but does not match.
     _check_order_id(order_id)
     profit, trigger = _price(take_profit, "take_profit"), _price(stop_trigger, "stop_trigger")
     limit = None if stop_limit is None else _price(stop_limit, "stop_limit")
