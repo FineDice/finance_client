@@ -13,7 +13,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from . import auth, order_forms, sbi_enum, utils
+from . import auth, order_forms, order_modify, sbi_enum, utils
 from .mail import gmail
 from .env import load_sbi_env
 from .read_recovery import ReadRecovery, ReadRecoveryError
@@ -945,14 +945,35 @@ class STOCK:
         return order_forms.prepare_buy_ifdoco(driver, self.trading_pass, code, quantity, take_profit, stop_trigger, limit_price,
                                               stop_limit, expires_on)
 
+    def modify_stop_sell(self, order_id: str, trigger_price: float, limit_price: float = None, *, submit=False):
+        """Fill the change of a listed stop sell up to the confirmation screen. order_id comes from list_orders."""
+        # The whole stop condition is replaced (limit_price=None: market). Returns the verified confirmation, or
+        # raises order_forms.UnverifiedConfirmation if it does not match. Nothing is changed.
+        driver = self._open_order_form(submit)
+        self._open_order_inquiry()
+        return order_modify.prepare_stop_modification(driver, self.trading_pass, order_id, trigger_price, limit_price)
+
+    def modify_oco_sell(self, order_id: str, take_profit: float, stop_trigger: float, stop_limit: float = None, *, submit=False):
+        """Fill the change of a listed OCO sell up to the confirmation screen. order_id comes from list_orders."""
+        # All prices are replaced (stop_limit=None: market). Returns the verified confirmation, or raises
+        # order_forms.UnverifiedConfirmation if it does not match. Nothing is changed.
+        driver = self._open_order_form(submit)
+        self._open_order_inquiry()
+        return order_modify.prepare_oco_modification(driver, self.trading_pass, order_id, take_profit, stop_trigger, stop_limit)
+
     def _open_order_form(self, submit):
         """Refuse what is not allowed before any page is touched, and return the driver which fills the form."""
         if submit is not False:
-            raise NotImplementedError("Placing stop, OCO and IFDOCO orders is not implemented; use submit=False")
+            raise NotImplementedError("Submitting stop, OCO and IFDOCO orders or their changes is not implemented; use submit=False")
         self._require_trading()
         if phone_authentication_pending(self.driver):
             raise PhoneAuthenticationRequired("Phone authentication is already pending; no order was prepared")
         return self._reading_driver()
+
+    def _open_order_inquiry(self):
+        """Show the order inquiry, or stop before any order is touched."""
+        if not self.open_ordered_position_page():
+            raise OrderPreparationError("The order inquiry was not reached; no order was changed")
 
     def _open_holding_sell_page(self, driver, code, quantity):
         if not self.open_position_page():

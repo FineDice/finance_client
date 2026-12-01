@@ -131,6 +131,74 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("private", self.text())
 
 
+class ModificationTests(unittest.TestCase):
+    def listed(self, order_id, order_type, trigger, triggered="成行", price=1300.0, side="現物売", direction="以下"):
+        limit = None if triggered == "成行" else float(triggered.rstrip("円"))
+        return replace(order(order_id, order_type, "条件"), side=side, price=price, trigger_price=trigger,
+                       trigger_direction=direction, triggered_order=triggered, triggered_price=limit)
+
+    def run_check(self, stock, arguments=("--modify",)):
+        self.output, self.snapshots = [], []
+        return sample.run(stock, sample.parse(list(arguments)), report=self.output.append, snapshot=self.snapshots.append,
+                          modify=lambda: [], confirmation=self.confirmation)
+
+    def confirmation(self, title="ご注文内容"):
+        if title == "訂正注文内容":
+            return {"訂正価格": "現在値が899円以下になった時点で成行で執行", "期間": "2026/12/01"}
+        return {"銘柄": "架空商事", "価格": "現在値が900円以下になった時点で成行で執行"}
+
+    def test_one_sell_order_of_each_type_is_changed_slightly_and_never_submitted(self):
+        stock = client([self.listed("1", "逆指値注文", 900.0, side="現物買"), self.listed("2", "逆指値注文", 900.0),
+                        self.listed("3", "OCO注文", 1200.0, "1100円")])
+        self.assertTrue(self.run_check(stock))
+        stock.modify_stop_sell.assert_called_once_with("2", 899, None, submit=False)
+        stock.modify_oco_sell.assert_called_once_with("3", 1310, 1190, 1090, submit=False)
+        stock.place_stop_sell.assert_not_called()
+        stock.place_oco_sell.assert_not_called()
+        self.assertEqual(self.snapshots, ["holdings", "orders", "modify_stop_confirm", "modify_oco_confirm", "orders_after"])
+        text = "\n".join(self.output)
+        self.assertEqual(text.count("確認画面の照合に成功（訂正していません）"), 2)
+        self.assertIn("注文の一覧と内容は実行の前後で変わっていません", text)
+        for private in ("899", "1310", "1190", "1090"):
+            self.assertNotIn(private, text)
+
+    def test_orders_without_usable_prices_are_not_opened(self):
+        for name, listed in (("none", []), ("buy only", [self.listed("1", "逆指値注文", 900.0, side="現物買")]),
+                             ("trigger not read", [order("1", "逆指値注文", "条件")]),
+                             ("upward trigger", [self.listed("1", "逆指値注文", 900.0, direction="以上")]),
+                             ("price too low", [self.listed("1", "逆指値注文", 1.0)])):
+            with self.subTest(name):
+                stock = client(listed)
+                self.assertFalse(self.run_check(stock))
+                stock.modify_stop_sell.assert_not_called()
+                stock.modify_oco_sell.assert_not_called()
+
+    def test_a_failed_change_is_reported_and_its_screen_saved(self):
+        stock = client([self.listed("1", "逆指値注文", 900.0), self.listed("2", "OCO注文", 900.0)])
+        stock.modify_stop_sell.side_effect = RuntimeError("private-page-content")
+        self.assertFalse(self.run_check(stock))
+        self.assertIn("modify_stop_confirm", self.snapshots)
+        stock.modify_oco_sell.assert_called_once()
+        self.assertNotIn("private", "\n".join(self.output))
+
+    def test_an_unverified_change_fails_and_reports_the_new_conditions_without_numbers(self):
+        stock = client([self.listed("1", "逆指値注文", 900.0)])
+        stock.modify_stop_sell.side_effect = sample.UnverifiedConfirmation("another stop condition")
+        self.assertFalse(self.run_check(stock))
+        text = "\n".join(self.output)
+        self.assertIn("未照合（訂正していません）: another stop condition", text)
+        self.assertIn("訂正価格: 現在値が#円以下になった時点で成行で執行", text)
+        self.assertIn("期間: #/#/#", text)
+        for private in ("899", "900", "架空商事"):
+            self.assertNotIn(private, text)
+
+    def test_nothing_is_changed_if_the_order_list_cannot_be_read(self):
+        stock = client()
+        stock.list_orders.side_effect = [sample.InquiryError("unsurveyed rows"), []]
+        self.assertFalse(self.run_check(stock))
+        stock.modify_stop_sell.assert_not_called()
+
+
 class ModifyScreenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

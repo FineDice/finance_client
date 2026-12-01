@@ -1,8 +1,9 @@
 """After one manual login, check the SBI inquiries and dry runs and save the screens. No order is placed or changed."""
 
 # What it presses: the menu links used by the inquiries, the "訂正" link of listed orders (it only opens the
-# input screen), and for --sell-code the sell link and the link to the confirmation screen. It never presses a
-# button which places, changes or cancels an order. The printed summary holds no account values.
+# input screen), for --sell-code the sell link, and for --sell-code and --modify the link to the confirmation
+# screen. It never presses a button which places, changes or cancels an order. The printed summary holds no
+# account values.
 
 import argparse
 from collections import Counter
@@ -99,6 +100,16 @@ def _report_orders(report, orders):
         report(line)
 
 
+def _report_rows(report, confirmation, shown, *title):
+    """Report the labels of a table of an unverified confirmation, and the chosen values with numbers hidden."""
+    read, rows = _attempt(report, "  確認画面の読取", lambda: confirmation(*title))
+    if read:
+        report("  項目: " + " / ".join(rows))
+        for key, value in rows.items():
+            if shown(key, value):
+                report(f"  {key}: {masked(value)}")
+
+
 def _dry_runs(stock, args, holdings, report, snapshot, confirmation):
     matching = [item for item in holdings or [] if item.code == args.sell_code and item.account == _ACCOUNT]
     if len(matching) != 1:
@@ -121,18 +132,70 @@ def _dry_runs(stock, args, holdings, report, snapshot, confirmation):
         except UnverifiedConfirmation as error:
             succeeded = False
             report(f"{label}の準備: 確認画面まで到達、未照合（発注していません）: {error}")
-            read, rows = _attempt(report, "  確認画面の読取", confirmation)
-            if read:
-                report("  項目: " + " / ".join(rows))
-                for key, value in rows.items():
-                    if "現在値が" in value:
-                        report(f"  {key}: {masked(value)}")
+            _report_rows(report, confirmation, lambda _, value: "現在値が" in value)
         except OrderFormError as error:
             succeeded = False
             report(f"{label}の準備: 中止（発注していません）: {error}")
         except Exception as error:
             succeeded = False
             report(f"{label}の準備: 失敗: {type(error).__name__}。注文照会で注文の有無を確認してください。")
+        _attempt(report, f"{label}の画面の保存", lambda: snapshot(name))
+    return succeeded
+
+
+def _below(price):
+    """Return the next whole check price below price. Whole multiples are valid price ticks."""
+    step = 10 if price > 1000 else 1
+    return (math.ceil(price / step) - 1) * step
+
+
+def _changed_prices(order):
+    """Return slightly lower stop prices (and a higher take profit) for a listed sell order, or None."""
+    if order.trigger_price is None or order.trigger_direction != "以下":
+        return None
+    if order.triggered_order == "成行":
+        limit = None
+    elif order.triggered_price is not None:
+        limit = _below(order.triggered_price)
+    else:
+        return None
+    prices = [_below(order.trigger_price), limit]
+    if order.order_type == "OCO注文":
+        if order.price is None:
+            return None
+        step = 10 if order.price >= 1000 else 1
+        prices.insert(0, (math.floor(order.price / step) + 1) * step)
+    return prices if all(price is None or price > 0 for price in prices) else None
+
+
+def _modifications(stock, orders, report, snapshot, confirmation):
+    """Fill a change of one listed stop sell and OCO sell up to the confirmation screen. Nothing is changed."""
+    succeeded = True
+    runs = (("逆指値の訂正", "逆指値注文", "modify_stop_confirm", stock.modify_stop_sell),
+            ("OCOの訂正", "OCO注文", "modify_oco_confirm", stock.modify_oco_sell))
+    for label, order_type, name, change in runs:
+        order = next((item for item in orders if item.order_type == order_type and item.side == "現物売"), None)
+        prices = None if order is None else _changed_prices(order)
+        if prices is None:
+            succeeded = False
+            reason = f"現物売の{order_type}がありません" if order is None else "現在の条件を読み取れないか、確認用の価格を作れません"
+            report(f"{label}: 実行しません。{reason}。")
+            continue
+        try:
+            change(order.order_id, *prices, submit=False)
+            report(f"{label}: 確認画面の照合に成功（訂正していません）")
+        except UnverifiedConfirmation as error:
+            succeeded = False
+            report(f"{label}: 確認画面まで到達、未照合（訂正していません）: {error}")
+            _report_rows(report, confirmation, lambda _, value: "現在値が" in value)
+            # This table holds only the new conditions, prices and the period.
+            _report_rows(report, confirmation, lambda key, _: "訂正" in key or key == "期間", "訂正注文内容")
+        except OrderFormError as error:
+            succeeded = False
+            report(f"{label}: 中止（訂正していません）: {error}")
+        except Exception as error:
+            succeeded = False
+            report(f"{label}: 失敗: {type(error).__name__}。注文照会で注文の内容を確認してください。")
         _attempt(report, f"{label}の画面の保存", lambda: snapshot(name))
     return succeeded
 
@@ -153,10 +216,18 @@ def run(stock, args, report, snapshot, modify, confirmation):
         report("訂正画面の保存: " + (", ".join(names) if names else "なし（表示中の一覧に訂正できる注文がありません）"))
     succeeded &= read_orders_ok & saved & opened
 
-    if not args.sell_code:
+    if args.modify:
+        if read_orders_ok:
+            succeeded &= _modifications(stock, orders, report, snapshot, confirmation)
+        else:
+            succeeded = False
+            report("訂正: 実行しません。注文照会を読み取れませんでした。")
+    if args.sell_code:
+        succeeded &= _dry_runs(stock, args, holdings, report, snapshot, confirmation)
+    else:
         report("発注準備: --sell-code がないため実行していません。")
-        return bool(succeeded)
-    succeeded &= _dry_runs(stock, args, holdings, report, snapshot, confirmation)
+        if not args.modify:
+            return bool(succeeded)
     # Leave the confirmation screen, and make sure that no order appeared, disappeared or changed.
     read_after, after = _attempt(report, "実行後の注文照会", stock.list_orders)
     _attempt(report, "実行後の画面の保存", lambda: snapshot("orders_after"))
@@ -176,6 +247,8 @@ def parse(argv=None):
     parser.add_argument("--env-file", help="Chromeの設定と取引パスワードを読む.env")
     parser.add_argument("--sell-code", help="逆指値とOCOの売りを確認画面まで準備する保有銘柄のコード。省略すると準備しません")
     parser.add_argument("--quantity", type=int, default=100, help="発注準備の株数（既定100）")
+    parser.add_argument("--modify", action="store_true",
+                        help="一覧の現物売の逆指値とOCOを1件ずつ、確認画面まで訂正を入力して照合します（訂正は確定しません）")
     return parser.parse_args(argv)
 
 
@@ -186,7 +259,7 @@ def main():
             sys.exit("--env-file のファイルがありません")
         load_sbi_env(args.env_file)
     directory = ROOT / "logs" / "sbi_screen_survey"
-    stock = STOCK(read_only=not args.sell_code, auto_login=False)
+    stock = STOCK(read_only=not (args.sell_code or args.modify), auto_login=False)
     try:
         input("開いたChromeで手動でログインし、ログイン後の画面が表示されたらEnter: ")
         driver = getattr(stock.driver, "raw_driver", stock.driver)
@@ -194,7 +267,7 @@ def main():
                         snapshot=lambda name: save(directory, f"{name}_auto", capture(driver)),
                         modify=lambda: open_modify_screens(driver, stock.open_ordered_position_page,
                                                            lambda name: save(directory, f"{name}_auto", capture(driver))),
-                        confirmation=lambda: read_confirmation(driver))
+                        confirmation=lambda *title: read_confirmation(driver, *title))
         print(f"画面の構造の保存先: {directory}")
         input("Enterで終了します。画面の発注・訂正・取消のボタンは押さないでください: ")
     finally:
