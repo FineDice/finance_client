@@ -100,15 +100,9 @@ def _check(driver, element, name):
 class _Form:
     """The input page of one order type; remembers what was entered so that it can be verified before continuing."""
 
-    def __init__(self, driver, side, tab, timeout):
-        self.driver, self.tab, self.timeout = driver, tab, timeout
+    def __init__(self, driver, tab, timeout):
+        self.driver, self.tab, self.timeout = driver, tab, timeout  # tab is also the id of the input table
         self.texts, self.choices = {}, []
-        _wait(driver, lambda _: normalize(f"注文入力({side})") in _headings(driver), timeout, f"The {side} order input is not shown")
-        link = _one(driver, f"a#stocktype_{tab}")
-        if "md-l-current" not in (link.get_attribute("class") or "").split():
-            link.click()
-        _wait(driver, lambda _: "md-l-current" in (_one(driver, f"a#stocktype_{tab}").get_attribute("class") or "").split()
-              and driver.find_element(By.ID, tab).is_displayed(), timeout, "The order type could not be selected")
 
     def shares(self, identifier, quantity):
         table = _one(self.driver, f"#{self.tab}")
@@ -150,7 +144,8 @@ class _Form:
                 raise OrderFormError("The expiry date could not be selected")
             self.choices.append(options[0])
 
-    def to_confirmation(self, password, side):
+    def to_confirmation(self, password, is_confirmation, is_receipt):
+        """Press the link to the confirmation screen. The two predicates classify a shown heading."""
         if not password:
             raise OrderFormError("The trading password is required to reach the confirmation screen")
         password_field = _one(self.driver, "input#pwd3")
@@ -174,11 +169,27 @@ class _Form:
 
         def arrived(_):
             headings = _headings(self.driver)
-            if any(heading.startswith("注文受付") for heading in headings):
+            if any(is_receipt(heading) for heading in headings):
                 raise ActionOutcomeUnknown("A receipt is shown instead of a confirmation: check the order inquiry before anything else")
-            return normalize(f"注文確認({side})") in headings
+            return any(is_confirmation(heading) for heading in headings)
 
         _wait(self.driver, arrived, self.timeout, "The confirmation screen was not shown; check the form for an error message")
+
+
+def _order_input(driver, side, tab, timeout):
+    """Show the input of one order type on the order input page of side."""
+    _wait(driver, lambda _: normalize(f"注文入力({side})") in _headings(driver), timeout, f"The {side} order input is not shown")
+    link = _one(driver, f"a#stocktype_{tab}")
+    if "md-l-current" not in (link.get_attribute("class") or "").split():
+        link.click()
+    _wait(driver, lambda _: "md-l-current" in (_one(driver, f"a#stocktype_{tab}").get_attribute("class") or "").split()
+          and driver.find_element(By.ID, tab).is_displayed(), timeout, "The order type could not be selected")
+    return _Form(driver, tab, timeout)
+
+
+def _to_order_confirmation(form, password, side):
+    form.to_confirmation(password, lambda heading: heading == normalize(f"注文確認({side})"),
+                         lambda heading: heading.startswith("注文受付"))
 
 
 @contextmanager
@@ -203,10 +214,10 @@ def _date(text):
         return None
 
 
-def _confirmation_rows(driver):
-    """Read the confirmation table. A row with a label only ("IFD1", "IFD2") starts a section."""
-    # The innermost table whose heading is "ご注文内容"; the page nests it in layout tables.
-    tables = driver.find_elements(By.XPATH, "//b[normalize-space()='ご注文内容']/ancestor::table[1]")
+def _confirmation_rows(driver, title="ご注文内容"):
+    """Read a confirmation table. A row with a label only ("IFD1", "IFD2") starts a section."""
+    # The innermost table with this heading; the page nests it in layout tables.
+    tables = driver.find_elements(By.XPATH, f"//b[normalize-space()='{title}']/ancestor::table[1]")
     tables = [table for table in tables if table.is_displayed()]
     if len(tables) != 1:
         raise OrderFormError("The confirmation table is not the surveyed one")
@@ -226,9 +237,9 @@ def _confirmation_rows(driver):
     return rows
 
 
-def read_confirmation(driver):
-    """Return the rows of the shown confirmation screen, label -> text. Used to examine an unverified one."""
-    return _confirmation_rows(driver)
+def read_confirmation(driver, title="ご注文内容"):
+    """Return the rows of a table of the shown confirmation screen, label -> text. Used to examine an unverified one."""
+    return _confirmation_rows(driver, title)
 
 
 def _row(rows, label):
@@ -329,7 +340,7 @@ def prepare_stop_sell(driver, password, code, quantity, trigger_price, limit_pri
     trigger = _price(trigger_price, "trigger_price")
     limit = None if limit_price is None else _price(limit_price, "limit_price")
     try:
-        form = _Form(driver, "現物売", "normal", timeout)
+        form = _order_input(driver, "現物売", "normal", timeout)
         market = _one(driver, "select#input_market_normal")
         if [normalize(o.text) for o in market.find_elements(By.TAG_NAME, "option") if o.is_selected()] != ["東証"]:
             raise OrderFormError("Stop orders require the Tokyo market")
@@ -342,7 +353,7 @@ def prepare_stop_sell(driver, password, code, quantity, trigger_price, limit_pri
         if limit is not None:
             form.text("gsn_input_price", _plain(limit))
         form.period(expires_on)
-        form.to_confirmation(password, "現物売")
+        _to_order_confirmation(form, password, "現物売")
         with _on_confirmation():
             rows = _confirmation_rows(driver)
             _verify_order_type(rows, "逆指値注文")
@@ -366,7 +377,7 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
     if profit <= trigger:
         raise OrderFormError("take_profit must be above stop_trigger")
     try:
-        form = _Form(driver, "現物売", "oco", timeout)
+        form = _order_input(driver, "現物売", "oco", timeout)
         if normalize(_one(driver, "#oco #sell_hitokutei_trade_kbn").text) != _ACCOUNT:
             raise OrderFormError("The holding is not in the specific account")
         form.shares("oco_input_quantity", quantity)
@@ -376,7 +387,7 @@ def prepare_oco_sell(driver, password, code, quantity, take_profit, stop_trigger
         if limit is not None:
             form.text("oco2_gsn_input_price", _plain(limit))
         form.period(expires_on)
-        form.to_confirmation(password, "現物売")
+        _to_order_confirmation(form, password, "現物売")
         with _on_confirmation():
             rows = _confirmation_rows(driver)
             _verify_order_type(rows, "OCO注文")
@@ -400,7 +411,7 @@ def prepare_buy_ifdoco(driver, password, code, quantity, take_profit, stop_trigg
     if profit <= trigger or (buy is not None and not trigger < buy < profit):
         raise OrderFormError("Prices must satisfy stop_trigger < limit_price < take_profit")
     try:
-        form = _Form(driver, "現物買", "ifdoco", timeout)
+        form = _order_input(driver, "現物買", "ifdoco", timeout)
         form.shares("ifdoco_input_quantity", quantity)
         form.choose("nariyuki_ifdoco_u" if buy is None else "sashine_ifdoco_u")
         if buy is not None:
@@ -414,7 +425,7 @@ def prepare_buy_ifdoco(driver, password, code, quantity, take_profit, stop_trigg
         if limit is not None:
             form.text("doneoco2_gsn_input_price", _plain(limit))
         form.period(expires_on)
-        form.to_confirmation(password, "現物買")
+        _to_order_confirmation(form, password, "現物買")
         with _on_confirmation():
             rows = _confirmation_rows(driver)
             _verify_ifdoco(rows, code, quantity, buy, profit, trigger, limit, expires_on)

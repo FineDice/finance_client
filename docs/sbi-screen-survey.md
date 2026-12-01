@@ -44,6 +44,14 @@ python samples/sbi_screen_survey.py --env-file "C:\path\to\.env"
 python samples/sbi_full_check.py --env-file <.envのパス> --sell-code <保有銘柄のコード>
 ```
 
+`--modify` を指定すると、一覧にある現物売の逆指値とOCOを1件ずつ、少し違う価格で確認画面まで入力して
+照合し、画面の構造を保存します（[注文の訂正](sbi-order-forms.md#逆指値とocoの訂正確認画面まで)）。
+**訂正は確定しません。**
+
+```powershell
+python samples/sbi_full_check.py --env-file <.envのパス> --modify
+```
+
 - 注文の画面を確認するには、その注文が出ている状態で実行します。注文の発注と取消は手動で行います。
 - 出力の要約は、件数、注文の種類と状況、数字を伏せた条件の行、成否と理由です。口座の値は表示しません。
 - 発注準備をした場合は、前後の注文照会を比べて、注文の一覧と各注文の内容（状況・株数・価格・期間・条件の行など）が
