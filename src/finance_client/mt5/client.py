@@ -241,16 +241,59 @@ class MT5Client(ClientBase):
     # __init__ (offline tests) on the behaviour from before magic existed.
     magic = None
 
-    # Resend guard for timeout/connection-type failures (see __request_order).
+    # Resend guard (see __request_order).
     _MAX_RESEND = 3
-    # How long to wait before each account check, and how many checks to make, before deciding that
-    # a failed request was not executed. An execution that shows up later than this is resent and can
-    # be executed twice: tune both per client (resend_check_wait / resend_check_count) once the real
-    # delay is measured. The defaults (1 s, 2 checks) are the values used so far.
+    # MT5 trade server return codes (MqlTradeResult.retcode) of a failed reply, by what the reply itself
+    # says about execution. Only these are taken as "the server did not execute the request":
+    _RETCODES_NOT_EXECUTED = frozenset(
+        {
+            10004,  # REQUOTE
+            10006,  # REJECT
+            10007,  # CANCEL (request canceled by trader)
+            10013,  # INVALID
+            10014,  # INVALID_VOLUME
+            10015,  # INVALID_PRICE
+            10016,  # INVALID_STOPS
+            10017,  # TRADE_DISABLED
+            10018,  # MARKET_CLOSED
+            10019,  # NO_MONEY
+            10020,  # PRICE_CHANGED
+            10021,  # PRICE_OFF
+            10022,  # INVALID_EXPIRATION
+            10024,  # TOO_MANY_REQUESTS
+            10025,  # NO_CHANGES
+            10026,  # SERVER_DISABLES_AT
+            10027,  # CLIENT_DISABLES_AT
+            10029,  # FROZEN
+            10030,  # INVALID_FILL
+            10032,  # ONLY_REAL
+            10033,  # LIMIT_ORDERS
+            10034,  # LIMIT_VOLUME
+            10035,  # INVALID_ORDER
+            10036,  # POSITION_CLOSED
+            10038,  # INVALID_CLOSE_VOLUME
+            10039,  # CLOSE_ORDER_EXIST
+            10040,  # LIMIT_POSITIONS
+            10041,  # REJECT_CANCEL
+            10042,  # LONG_ONLY
+            10043,  # SHORT_ONLY
+            10044,  # CLOSE_ONLY
+            10045,  # FIFO_CLOSE
+            10046,  # HEDGE_PROHIBITED
+        }
+    )
+    # ...and of those, the ones resent (as before) when the request could add exposure: REJECT.
+    # Every other failed reply (TIMEOUT 10012, CONNECTION 10031, ERROR 10011, ORDER_CHANGED 10023,
+    # LOCKED 10028, an unknown code, or no reply at all) may hide an execution and is never resent.
+    _RETCODES_RESEND = frozenset({10006})
+    # After such a reply the account is checked to find the execution: wait _RESEND_RECHECK_WAIT before
+    # each of _RESEND_RECHECK_COUNT checks. Not finding it is not proof that it wasn't executed (it can
+    # show up later), so it ends as OrderStateUnknown, never as a resend. Tune both per client
+    # (resend_check_wait / resend_check_count) once the real delay is measured. Defaults: 1 s, 2 checks.
     _RESEND_RECHECK_WAIT = 1.0
     _RESEND_RECHECK_COUNT = 2
     _RESEND_HISTORY_WINDOW = datetime.timedelta(days=1)  # +/- around now; MT5 history times are server wall clock
-    _SEND_NOT_EXECUTED, _SEND_EXECUTED, _SEND_UNKNOWN = "not_executed", "executed", "unknown"
+    _SEND_EXECUTED, _SEND_UNKNOWN = "executed", "unknown"
 
     @staticmethod
     def _validate_magic(magic):
@@ -375,11 +418,11 @@ class MT5Client(ClientBase):
                 user_name to tell this client's positions/orders apart. Defaults to None: orders keep the previous
                 magic (0 for market orders, a per-order number for limit/stop orders) and ownership is decided by
                 comment (user_name) only, exactly as before.
-            resend_check_wait (float, optional): seconds to wait before each account check after a timeout/connection
-                failure, before the order is resent. Defaults to None (class default, 1.0).
-            resend_check_count (int, optional): how many account checks must find nothing before the order is resent.
-                Defaults to None (class default, 2). An execution that becomes visible later than
-                resend_check_wait * resend_check_count is resent and can be executed twice.
+            resend_check_wait (float, optional): seconds to wait before each account check after a reply that
+                leaves execution unknown (timeout, connection error, ...). Defaults to None (class default, 1.0).
+            resend_check_count (int, optional): how many account checks to make to find such an execution.
+                Defaults to None (class default, 2). The order is never resent after such a reply: if no check
+                finds the execution, the result is OrderStateUnknown (the caller checks the account first).
         """
         self.magic = self._validate_magic(magic)
         wait, count = self._validate_resend_check(resend_check_wait, resend_check_count)
@@ -641,18 +684,22 @@ class MT5Client(ClientBase):
         return request
 
     def __request_order(self, request):
-        """Send *request*; resend up to _MAX_RESEND times on timeout/connection-type failures.
+        """Send *request*. A request that could be executed twice is resent only when the reply proves it wasn't executed.
 
-        A timeout doesn't mean the broker didn't execute the request. For requests that would
-        be executed twice by a resend (opening market orders, placing limit/stop orders, closing
-        a position), the account is checked before every resend:
-          - executed already  -> no resend; success with the ticket that was found
-          - not executed      -> resend (checked _RESEND_RECHECK_COUNT times, waiting _RESEND_RECHECK_WAIT before each)
-          - can't tell        -> no resend; (False, OrderStateUnknown(...))
-        "Can't tell" includes a terminal that is not connected to the trade server (its lists are stale).
-        For the same requests, order_send() returning None (the terminal didn't answer, so the request may
-        or may not have reached the server) also ends as (False, OrderStateUnknown(...)), still without resend.
-        Modify/remove/SL-TP requests don't add exposure when repeated and are resent as before.
+        Requests that add exposure when repeated (opening market orders, placing limit/stop orders,
+        closing a position):
+          - REJECT (_RETCODES_RESEND)                  -> resent after 1 s, up to _MAX_RESEND times (as before)
+          - other "not executed" replies (_RETCODES_NOT_EXECUTED: invalid stops, no money, requote, ...)
+                                                       -> plain failure, no resend (as before)
+          - any other failed reply (timeout, connection error, request processing error, unknown code)
+                                                       -> never resent. The account is checked (_RESEND_RECHECK_COUNT
+                                                          times, waiting _RESEND_RECHECK_WAIT before each):
+              executed found -> success with the ticket that was found
+              otherwise      -> (False, OrderStateUnknown(...)). Not finding it doesn't prove it wasn't executed.
+          - order_send() returned None (the terminal didn't answer) -> (False, OrderStateUnknown(...)), no resend
+        "Otherwise" includes a terminal that is not connected to the trade server (its lists are stale).
+        Modify/remove/SL-TP requests don't add exposure when repeated and are resent as before
+        (REJECT/TIMEOUT/CONNECTION, up to _MAX_RESEND times).
         """
         request = self._round_prices(request)
         snapshot = self._snapshot_before_send(request)
@@ -662,31 +709,36 @@ class MT5Client(ClientBase):
             retcode = self.__check_trade_result(result)
             if retcode in [enum.TRADE_DONE, enum.TRADE_PARTIAL_DONE]:
                 return True, result
-            if result is None:
-                error_details = mt5.last_error()[1]
-                if snapshot is not None:
-                    msg = f"order state unknown: order_send returned None ({error_details}). Not resent; check positions/orders before retrying."
-                    logger.error(msg)
-                    return False, OrderStateUnknown(msg)
-            else:
-                error_details = result.comment
-            if retcode != enum.TRADE_CONTEXT_BUSY:
-                return False, error_details
-            if retry >= self._MAX_RESEND:
-                logger.error(f"order failed after {retry} retries: {error_details}")
-                return False, error_details
+            error_details = mt5.last_error()[1] if result is None else result.comment
             if snapshot is None:
-                sleep(1)
+                # modify/remove/SL-TP: unchanged
+                resend = retcode == enum.TRADE_CONTEXT_BUSY
+            elif result is None:
+                msg = f"order state unknown: order_send returned None ({error_details}). Not resent; check positions/orders before retrying."
+                logger.error(msg)
+                return False, OrderStateUnknown(msg)
+            elif result.retcode in self._RETCODES_RESEND:
+                resend = True
+            elif result.retcode in self._RETCODES_NOT_EXECUTED:
+                resend = False
             else:
-                # _state_after_failed_send waits _RESEND_RECHECK_WAIT before each check
+                # The reply doesn't say whether it was executed. _state_after_failed_send waits before each check.
                 state, found = self._state_after_failed_send(request, snapshot)
                 if state == self._SEND_EXECUTED:
                     logger.warning(f"order reported '{error_details}' but was executed (ticket {found.order}); not resending.")
                     return True, found
-                if state == self._SEND_UNKNOWN:
-                    msg = f"order state unknown after '{error_details}': {found}. Not resent; check positions/orders before retrying."
-                    logger.error(msg)
-                    return False, OrderStateUnknown(msg)
+                msg = (
+                    f"order state unknown after '{error_details}' (retcode={result.retcode}): {found}. "
+                    "Not resent; check positions/orders before retrying."
+                )
+                logger.error(msg)
+                return False, OrderStateUnknown(msg)
+            if not resend:
+                return False, error_details
+            if retry >= self._MAX_RESEND:
+                logger.error(f"order failed after {retry} retries: {error_details}")
+                return False, error_details
+            sleep(1)
             retry += 1
 
     # ---- resend guard -------------------------------------------------------------------
@@ -803,13 +855,16 @@ class MT5Client(ClientBase):
         return True
 
     def _state_after_failed_send(self, request, snapshot):
-        """(state, detail): detail is a result-like object with .order when executed, else a reason."""
+        """(state, detail) after a reply that leaves execution unknown: _SEND_EXECUTED or _SEND_UNKNOWN.
+
+        detail is a result-like object with .order when executed, else the reason it is unknown. There is
+        no "not executed" outcome: an order that is not found yet may still show up, so it is never resent.
+        """
         if snapshot["kind"] == "close":
             return self._close_state(request, snapshot)
         known = snapshot["tickets"]
         if known is None:
             return self._SEND_UNKNOWN, "orders could not be queried before sending"
-        not_found_reason = None
         for _ in range(self._RESEND_RECHECK_COUNT):
             sleep(self._RESEND_RECHECK_WAIT)
             orders = self._orders_for_symbol(request.get("symbol"))
@@ -833,8 +888,7 @@ class MT5Client(ClientBase):
                 return self._SEND_UNKNOWN, f"{len(matches)} new orders match the request: {[o.ticket for o in matches]}"
             if others:
                 return self._SEND_UNKNOWN, f"new orders on {request.get('symbol')} that don't match the request: {[o.ticket for o in others]}"
-            not_found_reason = "no new order"
-        return self._SEND_NOT_EXECUTED, not_found_reason
+        return self._SEND_UNKNOWN, f"no executed order found in {self._RESEND_RECHECK_COUNT} checks (it may still show up)"
 
     def _close_state(self, request, snapshot):
         before = snapshot["volume"]
@@ -852,7 +906,8 @@ class MT5Client(ClientBase):
             if self._close_enough(closed, requested) or (after == 0.0 and requested >= before):
                 return self._SEND_EXECUTED, SimpleNamespace(order=0, retcode=None, comment="executed despite failure reply")
             return self._SEND_UNKNOWN, f"position {request['position']} volume changed {before} -> {after}, requested {requested}"
-        return self._SEND_NOT_EXECUTED, "position volume unchanged"
+        checks = self._RESEND_RECHECK_COUNT
+        return self._SEND_UNKNOWN, f"position {request['position']} volume unchanged in {checks} checks (the close may still show up)"
 
     def __get_attr_from_info(self, symbol, attr: str, retry=1):
         info = mt5.symbol_info(symbol)

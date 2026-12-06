@@ -1,9 +1,12 @@
 """Offline tests: MT5Client must not execute an order twice when it resends after a timeout.
 
 A TRADE_RETCODE_TIMEOUT/CONNECTION/REJECT reply was resent up to 3 times without looking at the
-account, so an order the broker had executed despite the timeout reply was executed again. Before a
-resend the client now checks the account: executed -> no resend; not executed -> resend; can't tell
--> no resend and an OrderStateUnknown failure. MetaTrader5 is a stub/fake: nothing reaches a terminal.
+account, so an order the broker had executed despite the timeout reply was executed again. Now a
+request that adds exposure (open/pending/close) is resent only after a reply that proves it was not
+executed (REJECT). After a reply that leaves execution unknown (timeout, connection error, ...) it is
+never resent: the account is checked, and the result is success if the execution is found, otherwise
+an OrderStateUnknown failure (not finding it is no proof). MetaTrader5 is a stub/fake: nothing reaches
+a terminal.
 """
 
 import os
@@ -76,15 +79,17 @@ class TestOpenOrderResendGuard(_GuardCase):
                 self.assertEqual(len(broker.executed), 1)
                 self.assertEqual(ticket, broker.next_ticket)
 
-    def test_timeout_not_executed_resends_once(self):
-        for label, call in ORDER_KINDS:
-            with self.subTest(label):
-                broker = self.use(FakeBroker(["timeout", "done"]))
-                suc, ticket = call(_bare_client())
-                self.assertTrue(suc)
-                self.assertEqual(len(broker.sent), 2)
-                self.assertEqual(len(broker.executed), 1)
-                self.assertEqual(ticket, broker.next_ticket)
+    def test_timeout_not_found_is_not_resent_and_reports_unknown(self):
+        # code review blocking item: "not found in the checks" is no proof of "not executed"
+        for outcome in ("timeout", "connection"):
+            for label, call in ORDER_KINDS:
+                with self.subTest(f"{label}/{outcome}"):
+                    broker = self.use(FakeBroker([outcome, "done"]))
+                    suc, detail = call(_bare_client())
+                    self.assertFalse(suc)
+                    self.assertIsInstance(detail, OrderStateUnknown)
+                    self.assertEqual(len(broker.sent), 1, "must not resend after a reply that leaves execution unknown")
+                    self.assertEqual(len(broker.executed), 0)
 
     def test_cannot_tell_does_not_resend_and_reports_unknown(self):
         for outcome in ("timeout_executed", "timeout"):
@@ -101,11 +106,12 @@ class TestOpenOrderResendGuard(_GuardCase):
 
 class TestOpenOrderResendGuardDetails(_GuardCase):
 
-    def test_connection_error_is_guarded_too(self):
-        broker = self.use(FakeBroker(["connection", "done"]))
-        suc, _ = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+    def test_connection_error_but_executed_is_found(self):
+        broker = self.use(FakeBroker([(10031, True), "done"]))  # CONNECTION reply, executed anyway
+        suc, ticket = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
         self.assertTrue(suc)
-        self.assertEqual(len(broker.executed), 1)
+        self.assertEqual(len(broker.sent), 1)
+        self.assertEqual(ticket, broker.next_ticket)
 
     def test_execution_seen_only_on_second_look_is_not_resent(self):
         broker = self.use(FakeBroker(["timeout_executed", "done"]))
@@ -130,13 +136,20 @@ class TestOpenOrderResendGuardDetails(_GuardCase):
         self.assertEqual(len(broker.sent), 1)
         self.assertEqual(ticket, broker.next_ticket)
 
-    def test_gives_up_after_three_resends_when_never_executed(self):
-        broker = self.use(FakeBroker(["timeout"] * 5))
+    def test_gives_up_after_three_resends_when_always_rejected(self):
+        broker = self.use(FakeBroker(["reject"] * 5))
         suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
         self.assertFalse(suc)
         self.assertNotIsInstance(detail, OrderStateUnknown)  # known: nothing was executed
         self.assertEqual(len(broker.sent), 4)
         self.assertEqual(len(broker.executed), 0)
+
+    def test_repeated_timeouts_are_sent_once(self):
+        broker = self.use(FakeBroker(["timeout"] * 5))
+        suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+        self.assertFalse(suc)
+        self.assertIsInstance(detail, OrderStateUnknown)
+        self.assertEqual(len(broker.sent), 1)
 
     def test_unrelated_new_order_on_symbol_makes_state_unknown(self):
         broker = self.use(FakeBroker(["timeout", "done"]))
@@ -169,7 +182,7 @@ class TestOpenOrderResendGuardDetails(_GuardCase):
         self.assertIsInstance(detail, OrderStateUnknown)
         self.assertEqual(len(broker.sent), 1)
 
-    def test_rejected_matching_order_counts_as_not_executed(self):
+    def test_rejected_matching_order_is_not_taken_for_the_execution(self):
         broker = self.use(FakeBroker(["timeout", "done"]))
         original_send = broker.order_send
 
@@ -189,19 +202,27 @@ class TestOpenOrderResendGuardDetails(_GuardCase):
             return reply
 
         broker.order_send = send_rejected
-        suc, _ = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
-        self.assertTrue(suc)
-        self.assertEqual(len(broker.sent), 2)
-        self.assertEqual(len(broker.executed), 1)
+        suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+        # a dead matching order is not "executed"; nothing else found -> unknown, still no resend
+        self.assertFalse(suc)
+        self.assertIsInstance(detail, OrderStateUnknown)
+        self.assertEqual(len(broker.sent), 1)
 
     def test_existing_orders_are_not_mistaken_for_the_new_one(self):
-        broker = self.use(FakeBroker(["timeout", "done"]))
-        # an identical earlier order of this client is already in the history
-        broker.history.append(broker.make_order(4000, broker.ORDER_TYPE_BUY, 0.1, comment="USDJPY_swing", state=broker.ORDER_STATE_FILLED))
-        suc, ticket = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
-        self.assertTrue(suc)
-        self.assertEqual(len(broker.sent), 2)
-        self.assertNotEqual(ticket, 4000)
+        for outcome in ("timeout", "timeout_executed"):
+            with self.subTest(outcome):
+                broker = self.use(FakeBroker([outcome, "done"]))
+                # an identical earlier order of this client is already in the history
+                broker.history.append(broker.make_order(4000, broker.ORDER_TYPE_BUY, 0.1, comment="USDJPY_swing", state=broker.ORDER_STATE_FILLED))
+                suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+                self.assertEqual(len(broker.sent), 1)
+                self.assertNotEqual(detail, 4000)
+                if outcome == "timeout":
+                    self.assertFalse(suc)
+                    self.assertIsInstance(detail, OrderStateUnknown)
+                else:
+                    self.assertTrue(suc)
+                    self.assertEqual(detail, broker.next_ticket)
 
 
 class TestCloseResendGuard(_GuardCase):
@@ -218,13 +239,15 @@ class TestCloseResendGuard(_GuardCase):
         self.assertEqual(len(broker.sent), 1)
         self.assertAlmostEqual(broker.positions[4242].volume, 0.2)
 
-    def test_close_timeout_not_executed_is_resent(self):
-        broker = self.use(FakeBroker(["timeout", "done"]))
-        client = self._client_with_position(broker)
-        result = client._buy_to_close(SYMBOL, 150.0, 0.1, result=4242)
-        self.assertTrue(result)
-        self.assertEqual(len(broker.sent), 2)
-        self.assertAlmostEqual(broker.positions[4242].volume, 0.2)
+    def test_close_timeout_not_found_is_not_resent_and_reports_unknown(self):
+        for outcome in ("timeout", "connection"):
+            with self.subTest(outcome):
+                broker = self.use(FakeBroker([outcome, "done"]))
+                client = self._client_with_position(broker)
+                result = client._buy_to_close(SYMBOL, 150.0, 0.1, result=4242)
+                self.assertIsInstance(result, OrderStateUnknown)
+                self.assertEqual(len(broker.sent), 1)
+                self.assertAlmostEqual(broker.positions[4242].volume, 0.3)
 
     def test_close_state_unknown_is_not_resent_and_is_reported(self):
         broker = self.use(FakeBroker(["timeout_executed", "done"]))
@@ -437,12 +460,12 @@ class TestDisconnectedTerminalIsUnknown(_GuardCase):
                 self.assertIsInstance(detail, OrderStateUnknown)
                 self.assertEqual(len(broker.sent), 1)
 
-    def test_connected_success_path_is_unchanged(self):
-        broker = self.use(FakeBroker(["timeout", "done"]))
-        suc, _ = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+    def test_connected_terminal_still_finds_the_execution(self):
+        broker = self.use(FakeBroker(["timeout_executed", "done"]))
+        suc, ticket = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
         self.assertTrue(suc)
-        self.assertEqual(len(broker.sent), 2)
-        self.assertEqual(len(broker.executed), 1)
+        self.assertEqual(len(broker.sent), 1)
+        self.assertEqual(ticket, broker.next_ticket)
 
 
 class TestOrderSendNoneIsUnknown(_GuardCase):
@@ -520,13 +543,15 @@ class TestResendCheckSettings(_GuardCase):
         _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
         self.assertEqual([c.args for c in self.sleep.call_args_list], [(1.0,), (1.0,)])
 
-    def test_late_execution_beyond_the_checks_is_resent(self):
-        # the remaining risk, shown: visible only on the 3rd look -> default (2 checks) resends -> twice
+    def test_late_execution_beyond_the_checks_is_not_resent(self):
+        # was the remaining risk (visible only on the 3rd look -> resent -> executed twice); now unknown, once
         broker = self.use(FakeBroker(["timeout_executed", "done"]))
         broker.appear_on_look = 3
-        suc, _ = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
-        self.assertTrue(suc)
-        self.assertEqual(len(broker.executed), 2)
+        suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+        self.assertFalse(suc)
+        self.assertIsInstance(detail, OrderStateUnknown)
+        self.assertEqual(len(broker.sent), 1)
+        self.assertEqual(len(broker.executed), 1)
 
     def test_more_checks_catch_a_late_execution(self):
         broker = self.use(FakeBroker(["timeout_executed", "done"]))
@@ -546,8 +571,10 @@ class TestResendCheckSettings(_GuardCase):
         client = _bare_client()
         client._RESEND_RECHECK_COUNT = 4
         client._RESEND_RECHECK_WAIT = 0.5
-        self.assertTrue(client._sell_to_close(SYMBOL, 150.0, 0.1, result=4242))
+        # all 4 checks are used; nothing found -> unknown, not resent
+        self.assertIsInstance(client._sell_to_close(SYMBOL, 150.0, 0.1, result=4242), OrderStateUnknown)
         self.assertEqual([c.args for c in self.sleep.call_args_list], [(0.5,)] * 4)
+        self.assertEqual(len(broker.sent), 1)
 
     def test_constructor_takes_and_validates_the_settings(self):
         broker = self.use(FakeBroker([]))
@@ -569,6 +596,139 @@ class TestResendCheckSettings(_GuardCase):
             ):
                 with self.subTest(kwargs), self.assertRaises(ValueError):
                     MT5Client(1, "unused", "Fake-Demo", simulation=True, **kwargs)
+
+
+CLOSE_CASES = [
+    # (label, position volume, close call): full and partial closes of position 4242
+    ("full_sell_to_close", 0.1, lambda c: c._sell_to_close(SYMBOL, 150.0, 0.1, result=4242)),
+    ("full_buy_to_close", 0.1, lambda c: c._buy_to_close(SYMBOL, 150.0, 0.1, result=4242)),
+    ("partial_sell_to_close", 0.3, lambda c: c._sell_to_close(SYMBOL, 150.0, 0.1, result=4242)),
+    ("partial_buy_to_close", 0.3, lambda c: c._buy_to_close(SYMBOL, 150.0, 0.1, result=4242)),
+]
+
+
+class TestLateExecutionIsNeverResent(_GuardCase):
+    """Code review blocking item: an execution that shows up after the checks must not lead to a resend."""
+
+    LATE_LOOKS = (3, 5)  # with the default 2 checks, visible only after the checks are used up
+
+    def test_open_and_pending_orders(self):
+        for look in self.LATE_LOOKS:
+            for label, call in ORDER_KINDS:
+                with self.subTest(f"{label}/look{look}"):
+                    broker = self.use(FakeBroker(["timeout_executed", "done"]))
+                    broker.appear_on_look = look
+                    suc, detail = call(_bare_client())
+                    self.assertFalse(suc)
+                    self.assertIsInstance(detail, OrderStateUnknown)
+                    self.assertEqual(len(broker.sent), 1)
+                    self.assertEqual(len(broker.executed), 1, "executed once, never twice")
+
+    def test_full_and_partial_closes(self):
+        for look in self.LATE_LOOKS:
+            for label, volume, call in CLOSE_CASES:
+                with self.subTest(f"{label}/look{look}"):
+                    broker = self.use(FakeBroker(["timeout_executed", "done"]))
+                    broker.add_position(4242, broker.POSITION_TYPE_BUY, volume, comment="USDJPY_swing")
+                    broker.appear_on_look = look
+                    self.assertIsInstance(call(_bare_client()), OrderStateUnknown)
+                    self.assertEqual(len(broker.sent), 1)
+                    self.assertEqual(len(broker.executed), 1, "closed once, never twice")
+                    for _ in range(look):  # let the late execution show up: the position is reduced by 0.1, once
+                        broker.positions_get(ticket=4242)
+                    remaining = broker.positions[4242].volume if 4242 in broker.positions else 0.0
+                    self.assertAlmostEqual(remaining, round(volume - 0.1, 8))
+
+    def test_more_checks_still_find_a_late_execution(self):
+        # the check settings only help to find the execution; they never lead to a resend
+        for label, call in ORDER_KINDS:
+            with self.subTest(label):
+                broker = self.use(FakeBroker(["timeout_executed", "done"]))
+                broker.appear_on_look = 5
+                client = _bare_client()
+                client._RESEND_RECHECK_COUNT = 5
+                suc, ticket = call(client)
+                self.assertTrue(suc)
+                self.assertEqual(ticket, broker.next_ticket)
+                self.assertEqual(len(broker.sent), 1)
+        for label, volume, call in CLOSE_CASES:
+            with self.subTest(label):
+                broker = self.use(FakeBroker(["timeout_executed", "done"]))
+                broker.add_position(4242, broker.POSITION_TYPE_BUY, volume, comment="USDJPY_swing")
+                broker.appear_on_look = 5
+                client = _bare_client()
+                client._RESEND_RECHECK_COUNT = 5
+                self.assertTrue(call(client))
+                self.assertEqual(len(broker.sent), 1)
+
+
+class TestRepliesThatProveNoExecution(_GuardCase):
+    """Only a reply that proves the request wasn't executed allows a resend (REJECT); others don't resend."""
+
+    def test_reject_is_resent_as_before(self):
+        for label, call in ORDER_KINDS:
+            with self.subTest(label):
+                broker = self.use(FakeBroker(["reject", "done"]))
+                suc, ticket = call(_bare_client())
+                self.assertTrue(suc)
+                self.assertEqual(len(broker.sent), 2)
+                self.assertEqual(len(broker.executed), 1)
+                self.assertEqual(ticket, broker.next_ticket)
+        for label, volume, call in CLOSE_CASES:
+            with self.subTest(label):
+                broker = self.use(FakeBroker(["reject", "done"]))
+                broker.add_position(4242, broker.POSITION_TYPE_BUY, volume, comment="USDJPY_swing")
+                self.assertTrue(call(_bare_client()))
+                self.assertEqual(len(broker.sent), 2)
+                self.assertEqual(len(broker.executed), 1)
+
+    def test_reject_then_timeout_is_not_resent_again(self):
+        broker = self.use(FakeBroker(["reject", "timeout", "done"]))
+        suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+        self.assertFalse(suc)
+        self.assertIsInstance(detail, OrderStateUnknown)
+        self.assertEqual(len(broker.sent), 2)
+        broker = self.use(FakeBroker(["reject", "timeout_executed", "done"]))
+        suc, ticket = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+        self.assertTrue(suc)
+        self.assertEqual(len(broker.sent), 2)
+        self.assertEqual(len(broker.executed), 1)
+        self.assertEqual(ticket, broker.next_ticket)
+
+    def test_other_not_executed_replies_fail_plainly_without_resend(self):
+        # as before: a plain error string, no account check, no resend
+        for code in (10004, 10007, 10016, 10018, 10019, 10020, 10024):
+            with self.subTest(code):
+                self.sleep.reset_mock()
+                broker = self.use(FakeBroker([(code, False), "done"]))
+                suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+                self.assertFalse(suc)
+                self.assertNotIsInstance(detail, OrderStateUnknown)
+                self.assertEqual(len(broker.sent), 1)
+                self.sleep.assert_not_called()
+
+    def test_ambiguous_replies_are_checked_and_never_resent(self):
+        # ERROR, TIMEOUT, ORDER_CHANGED, LOCKED, CONNECTION and codes not in MT5's list leave execution unknown
+        for code in (10011, 10012, 10023, 10028, 10031, 99999):
+            for executed in (False, True):
+                with self.subTest(f"{code}/executed={executed}"):
+                    broker = self.use(FakeBroker([(code, executed), "done"]))
+                    suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+                    self.assertEqual(len(broker.sent), 1)
+                    if executed:
+                        self.assertTrue(suc)
+                        self.assertEqual(detail, broker.next_ticket)
+                    else:
+                        self.assertFalse(suc)
+                        self.assertIsInstance(detail, OrderStateUnknown)
+
+    def test_modify_requests_still_retry_on_timeout_and_reject(self):
+        for outcome in ("timeout", "connection", "reject"):
+            with self.subTest(outcome):
+                broker = self.use(FakeBroker([outcome, "done"]))
+                with patch("finance_client.client_base.ClientBase.cancel_order", return_value=True):
+                    self.assertTrue(_bare_client().cancel_order(5001))
+                self.assertEqual(len(broker.sent), 2)
 
 
 if __name__ == "__main__":

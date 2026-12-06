@@ -17,10 +17,12 @@ class OrderStateUnknown(str):
     """Failure detail meaning "the order may or may not have been executed".
 
     Returned in place of the usual error string (e.g. the second value of
-    ``open_trade()`` / ``ClosedResult.msg``) when a request failed with a
-    timeout/connection-type error and the account could not be queried well
-    enough to tell whether the broker executed it. The request is NOT resent,
-    so it can't be executed twice. It is a ``str`` so existing callers that log
+    ``open_trade()`` / ``ClosedResult.msg``) when a request failed with a reply
+    that doesn't say whether it was executed (timeout, connection error, no
+    reply, ...) and the account checks didn't find the execution. That is not
+    proof it wasn't executed (it may show up later), so the request is NOT
+    resent and can't be executed twice; it may also not have been executed at
+    all. It is a ``str`` so existing callers that log
     or forward the message keep working; callers that care can check
     ``isinstance(detail, OrderStateUnknown)`` and reconcile from the broker
     (get_positions()/get_orders()) before retrying.

@@ -50,11 +50,16 @@ CONSTANTS = {
     "TRADE_RETCODE_PLACED": 10008,
     "TRADE_RETCODE_DONE": 10009,
     "TRADE_RETCODE_DONE_PARTIAL": 10010,
+    "TRADE_RETCODE_CANCEL": 10007,
+    "TRADE_RETCODE_ERROR": 10011,
     "TRADE_RETCODE_TIMEOUT": 10012,
     "TRADE_RETCODE_INVALID_STOPS": 10016,
+    "TRADE_RETCODE_MARKET_CLOSED": 10018,
     "TRADE_RETCODE_NO_MONEY": 10019,
     "TRADE_RETCODE_PRICE_CHANGED": 10020,
+    "TRADE_RETCODE_ORDER_CHANGED": 10023,
     "TRADE_RETCODE_TOO_MANY_REQUESTS": 10024,
+    "TRADE_RETCODE_LOCKED": 10028,
     "TRADE_RETCODE_CONNECTION": 10031,
 }
 
@@ -80,6 +85,8 @@ class FakeBroker(SimpleNamespace):
     "connection"           don't execute, reply CONNECTION with order=0
     "none_executed"        execute, but order_send returns None (the terminal didn't answer)
     "none"                 don't execute, order_send returns None
+    "reject"               don't execute, reply REJECT with order=0
+    (retcode, executed)    reply this retcode with order=0; execute first if executed is True
 
     Orders carry position_id (0 for a pending order, the order's own ticket for an opening deal, the
     closed position's ticket for a close) and reason (ORDER_REASON_EXPERT, as for API orders), like MT5.
@@ -110,6 +117,13 @@ class FakeBroker(SimpleNamespace):
         self.sent.append(dict(request))
         outcome = self.script.pop(0) if self.script else "done"
         ticket = 0
+        if isinstance(outcome, tuple):
+            code, executed = outcome
+            if executed:
+                self._execute(request)
+            return SimpleNamespace(retcode=code, order=0, comment=f"retcode {code}")
+        if outcome == "reject":
+            return SimpleNamespace(retcode=self.TRADE_RETCODE_REJECT, order=0, comment="Request rejected")
         if outcome in ("done", "timeout_executed", "none_executed"):
             ticket = self._execute(request)
         if outcome in ("none", "none_executed"):
@@ -127,12 +141,13 @@ class FakeBroker(SimpleNamespace):
         ticket = self.next_ticket
         action = request["action"]
         position_id = 0
+        late = bool(self.appear_late or self.appear_on_look)
         if action == self.TRADE_ACTION_DEAL and request.get("position") is not None:
             position_id = request["position"]
-            pos = self.positions[request["position"]]
-            pos.volume = round(pos.volume - request["volume"], 8)
-            if pos.volume <= 0:
-                del self.positions[request["position"]]
+            if late:
+                self._hidden.append(lambda: self._reduce_position(request["position"], request["volume"]))
+            else:
+                self._reduce_position(request["position"], request["volume"])
             state = self.ORDER_STATE_FILLED
             target = self.history
         elif action == self.TRADE_ACTION_DEAL:
@@ -164,11 +179,17 @@ class FakeBroker(SimpleNamespace):
             position_id=position_id,
             reason=self.ORDER_REASON_EXPERT,
         )
-        if self.appear_late or self.appear_on_look:
-            self._hidden.append((target, order))
+        if late:
+            self._hidden.append(lambda: target.append(order))
         else:
             target.append(order)
         return ticket
+
+    def _reduce_position(self, ticket, volume):
+        pos = self.positions[ticket]
+        pos.volume = round(pos.volume - volume, 8)
+        if pos.volume <= 0:
+            del self.positions[ticket]
 
     # --- queries -----------------------------------------------------------------------
     def fail_queries_after_next_send(self):
@@ -187,12 +208,13 @@ class FakeBroker(SimpleNamespace):
         return self.fail_queries or (self._fail_from_send is not None and len(self.sent) >= self._fail_from_send)
 
     def _look(self):
-        # with appear_late, executions become visible from the second look after the send
+        # with appear_late, executions (new orders, and position volume after a close) become visible from
+        # the second look after the send; with appear_on_look=N, from the Nth
         if self._hidden and len(self.sent) > 0:
             self._looks += 1
             if self._looks >= (self.appear_on_look or 2):
-                for target, order in self._hidden:
-                    target.append(order)
+                for show in self._hidden:
+                    show()
                 self._hidden = []
 
     def orders_get(self, symbol=None, ticket=None):
