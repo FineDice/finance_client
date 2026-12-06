@@ -29,6 +29,10 @@ CONSTANTS = {
     "ORDER_STATE_FILLED": 4,
     "ORDER_STATE_REJECTED": 5,
     "ORDER_STATE_EXPIRED": 6,
+    "ORDER_REASON_CLIENT": 0,
+    "ORDER_REASON_MOBILE": 1,
+    "ORDER_REASON_WEB": 2,
+    "ORDER_REASON_EXPERT": 3,
     "ORDER_FILLING_IOC": 1,
     "ORDER_TIME_GTC": 0,
     "ORDER_TIME_SPECIFIED": 2,
@@ -74,6 +78,11 @@ class FakeBroker(SimpleNamespace):
     "timeout_executed"     execute, but reply TIMEOUT with order=0
     "timeout"              don't execute, reply TIMEOUT with order=0
     "connection"           don't execute, reply CONNECTION with order=0
+    "none_executed"        execute, but order_send returns None (the terminal didn't answer)
+    "none"                 don't execute, order_send returns None
+
+    Orders carry position_id (0 for a pending order, the order's own ticket for an opening deal, the
+    closed position's ticket for a close) and reason (ORDER_REASON_EXPERT, as for API orders), like MT5.
     """
 
     def __init__(self, script, symbol="USDJPY"):
@@ -89,6 +98,9 @@ class FakeBroker(SimpleNamespace):
         self._fail_from_send = None  # see fail_queries_after_next_send()
         self.fail_queries = False
         self.appear_late = False  # an execution becomes visible only on the second look
+        self.appear_on_look = None  # ...or only on this look (1-based); overrides appear_late
+        self.connected = True  # terminal_info().connected
+        self._disconnect_from_send = None  # see disconnect_after_next_send()
         self._hidden = []
         self._looks = 0
         self.__version__ = "fake"
@@ -98,8 +110,10 @@ class FakeBroker(SimpleNamespace):
         self.sent.append(dict(request))
         outcome = self.script.pop(0) if self.script else "done"
         ticket = 0
-        if outcome in ("done", "timeout_executed"):
+        if outcome in ("done", "timeout_executed", "none_executed"):
             ticket = self._execute(request)
+        if outcome in ("none", "none_executed"):
+            return None
         if outcome == "done":
             pending = request["action"] == self.TRADE_ACTION_PENDING
             code = self.TRADE_RETCODE_PLACED if pending else self.TRADE_RETCODE_DONE
@@ -112,7 +126,9 @@ class FakeBroker(SimpleNamespace):
         self.next_ticket += 1
         ticket = self.next_ticket
         action = request["action"]
+        position_id = 0
         if action == self.TRADE_ACTION_DEAL and request.get("position") is not None:
+            position_id = request["position"]
             pos = self.positions[request["position"]]
             pos.volume = round(pos.volume - request["volume"], 8)
             if pos.volume <= 0:
@@ -120,11 +136,12 @@ class FakeBroker(SimpleNamespace):
             state = self.ORDER_STATE_FILLED
             target = self.history
         elif action == self.TRADE_ACTION_DEAL:
+            position_id = ticket
             self.add_position(
                 ticket,
                 request["type"],
                 request["volume"],
-                magic=request.get("magic", 0),
+                magic=request.get("magic") or 0,
                 comment=request.get("comment", ""),
                 symbol=request["symbol"],
             )
@@ -140,12 +157,14 @@ class FakeBroker(SimpleNamespace):
             request["type"],
             request["volume"],
             price=request.get("price"),
-            magic=request.get("magic", 0),
+            magic=request.get("magic") or 0,  # MT5 stores a missing/None magic as 0
             comment=request.get("comment", ""),
             state=state,
             symbol=request.get("symbol", self.symbol),
+            position_id=position_id,
+            reason=self.ORDER_REASON_EXPERT,
         )
-        if self.appear_late:
+        if self.appear_late or self.appear_on_look:
             self._hidden.append((target, order))
         else:
             target.append(order)
@@ -156,6 +175,14 @@ class FakeBroker(SimpleNamespace):
         """From the next order_send on, every account query returns None (MT5's error reply)."""
         self._fail_from_send = len(self.sent) + 1
 
+    def disconnect_after_next_send(self):
+        """From the next order_send on, terminal_info().connected is False (the lists still answer)."""
+        self._disconnect_from_send = len(self.sent) + 1
+
+    def terminal_info(self):
+        disconnected = self._disconnect_from_send is not None and len(self.sent) >= self._disconnect_from_send
+        return SimpleNamespace(connected=self.connected and not disconnected)
+
     def _query_failed(self):
         return self.fail_queries or (self._fail_from_send is not None and len(self.sent) >= self._fail_from_send)
 
@@ -163,7 +190,7 @@ class FakeBroker(SimpleNamespace):
         # with appear_late, executions become visible from the second look after the send
         if self._hidden and len(self.sent) > 0:
             self._looks += 1
-            if self._looks >= 2:
+            if self._looks >= (self.appear_on_look or 2):
                 for target, order in self._hidden:
                     target.append(order)
                 self._hidden = []
@@ -192,7 +219,7 @@ class FakeBroker(SimpleNamespace):
         return (-10005, "IPC timeout")
 
     # --- fixtures ----------------------------------------------------------------------
-    def make_order(self, ticket, type_, volume, price=None, magic=0, comment="", state=None, symbol=None):
+    def make_order(self, ticket, type_, volume, price=None, magic=0, comment="", state=None, symbol=None, position_id=None, reason=None):
         return SimpleNamespace(
             ticket=ticket,
             symbol=symbol or self.symbol,
@@ -206,6 +233,9 @@ class FakeBroker(SimpleNamespace):
             tp=0.0,
             sl=0.0,
             time_setup=0,
+            # an opening order by default: filled market orders point at the position they opened
+            position_id=(0 if type_ not in (self.ORDER_TYPE_BUY, self.ORDER_TYPE_SELL) else ticket) if position_id is None else position_id,
+            reason=self.ORDER_REASON_EXPERT if reason is None else reason,
         )
 
     def add_position(self, ticket, type_, volume, magic=0, comment="", symbol=None, identifier=None):
