@@ -87,6 +87,9 @@ class FakeBroker(SimpleNamespace):
     "none"                 don't execute, order_send returns None
     "reject"               don't execute, reply REJECT with order=0
     (retcode, executed)    reply this retcode with order=0; execute first if executed is True
+    (retcode, executed, True)
+                           same, but the reply carries an order ticket (order != 0): the executed
+                           order's ticket, or a ticket no order has when nothing was executed
 
     Orders carry position_id (0 for a pending order, the order's own ticket for an opening deal, the
     closed position's ticket for a close) and reason (ORDER_REASON_EXPERT, as for API orders), like MT5.
@@ -118,10 +121,13 @@ class FakeBroker(SimpleNamespace):
         outcome = self.script.pop(0) if self.script else "done"
         ticket = 0
         if isinstance(outcome, tuple):
-            code, executed = outcome
+            code, executed = outcome[:2]
+            with_ticket = len(outcome) > 2 and outcome[2]
             if executed:
-                self._execute(request)
-            return SimpleNamespace(retcode=code, order=0, comment=f"retcode {code}")
+                ticket = self._execute(request)
+            elif with_ticket:
+                ticket = 900001  # a ticket the broker assigned but never shows in orders/history
+            return SimpleNamespace(retcode=code, order=ticket if with_ticket else 0, comment=f"retcode {code}")
         if outcome == "reject":
             return SimpleNamespace(retcode=self.TRADE_RETCODE_REJECT, order=0, comment="Request rejected")
         if outcome in ("done", "timeout_executed", "none_executed"):

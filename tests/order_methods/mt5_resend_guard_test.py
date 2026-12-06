@@ -682,6 +682,44 @@ class TestRepliesThatProveNoExecution(_GuardCase):
                 self.assertEqual(len(broker.sent), 2)
                 self.assertEqual(len(broker.executed), 1)
 
+    def test_reject_with_a_ticket_is_checked_and_not_resent(self):
+        # QA2: master resent REJECT only when result.order == 0. A REJECT that carries a ticket may hide an
+        # execution, so it is checked like a timeout: found -> success, otherwise unknown; sent once either way.
+        for executed in (False, True):
+            for label, call in ORDER_KINDS:
+                with self.subTest(f"{label}/executed={executed}"):
+                    broker = self.use(FakeBroker([(10006, executed, True), "done"]))
+                    suc, detail = call(_bare_client())
+                    self.assertEqual(len(broker.sent), 1)
+                    self.assertEqual(len(broker.executed), int(executed))
+                    if executed:
+                        self.assertTrue(suc)
+                        self.assertEqual(detail, broker.next_ticket)
+                    else:
+                        self.assertFalse(suc)
+                        self.assertIsInstance(detail, OrderStateUnknown)
+            for label, volume, call in CLOSE_CASES:
+                with self.subTest(f"{label}/executed={executed}"):
+                    broker = self.use(FakeBroker([(10006, executed, True), "done"]))
+                    broker.add_position(4242, broker.POSITION_TYPE_BUY, volume, comment="USDJPY_swing")
+                    detail = call(_bare_client())
+                    self.assertEqual(len(broker.sent), 1)
+                    self.assertEqual(len(broker.executed), int(executed))
+                    if executed:
+                        self.assertTrue(detail)
+                        self.assertNotIsInstance(detail, OrderStateUnknown)
+                    else:
+                        self.assertIsInstance(detail, OrderStateUnknown)
+
+    def test_reject_without_a_ticket_is_still_resent(self):
+        # the (10006, False) reply has order == 0, like "reject": resent, as in master
+        broker = self.use(FakeBroker([(10006, False), "done"]))
+        suc, ticket = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
+        self.assertTrue(suc)
+        self.assertEqual(len(broker.sent), 2)
+        self.assertEqual(len(broker.executed), 1)
+        self.assertEqual(ticket, broker.next_ticket)
+
     def test_reject_then_timeout_is_not_resent_again(self):
         broker = self.use(FakeBroker(["reject", "timeout", "done"]))
         suc, detail = _bare_client()._market_buy(SYMBOL, 150.0, 0.1)
@@ -721,6 +759,12 @@ class TestRepliesThatProveNoExecution(_GuardCase):
                     else:
                         self.assertFalse(suc)
                         self.assertIsInstance(detail, OrderStateUnknown)
+
+    def test_modify_request_with_a_ticketed_reject_is_not_resent_as_in_master(self):
+        broker = self.use(FakeBroker([(10006, False, True), "done"]))
+        with patch("finance_client.client_base.ClientBase.cancel_order", return_value=True):
+            _bare_client().cancel_order(5001)
+        self.assertEqual(len(broker.sent), 1)
 
     def test_modify_requests_still_retry_on_timeout_and_reject(self):
         for outcome in ("timeout", "connection", "reject"):

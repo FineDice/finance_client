@@ -282,9 +282,11 @@ class MT5Client(ClientBase):
             10046,  # HEDGE_PROHIBITED
         }
     )
-    # ...and of those, the ones resent (as before) when the request could add exposure: REJECT.
-    # Every other failed reply (TIMEOUT 10012, CONNECTION 10031, ERROR 10011, ORDER_CHANGED 10023,
-    # LOCKED 10028, an unknown code, or no reply at all) may hide an execution and is never resent.
+    # ...and of those, the ones resent when the request could add exposure: REJECT, and only when the
+    # reply carries no order ticket (result.order == 0), the same condition as master's resend. A REJECT
+    # that carries a ticket (result.order != 0) is not resent: like TIMEOUT 10012, CONNECTION 10031,
+    # ERROR 10011, ORDER_CHANGED 10023, LOCKED 10028, an unknown code, or no reply at all, it may hide
+    # an execution, so the account is checked instead.
     _RETCODES_RESEND = frozenset({10006})
     # After such a reply the account is checked to find the execution: wait _RESEND_RECHECK_WAIT before
     # each of _RESEND_RECHECK_COUNT checks. Not finding it is not proof that it wasn't executed (it can
@@ -688,10 +690,12 @@ class MT5Client(ClientBase):
 
         Requests that add exposure when repeated (opening market orders, placing limit/stop orders,
         closing a position):
-          - REJECT (_RETCODES_RESEND)                  -> resent after 1 s, up to _MAX_RESEND times (as before)
+          - REJECT (_RETCODES_RESEND) with result.order == 0
+                                                       -> resent after 1 s, up to _MAX_RESEND times (master's condition)
           - other "not executed" replies (_RETCODES_NOT_EXECUTED: invalid stops, no money, requote, ...)
                                                        -> plain failure, no resend (as before)
-          - any other failed reply (timeout, connection error, request processing error, unknown code)
+          - REJECT with a ticket (result.order != 0), or any other failed reply (timeout, connection
+            error, request processing error, unknown code)
                                                        -> never resent. The account is checked (_RESEND_RECHECK_COUNT
                                                           times, waiting _RESEND_RECHECK_WAIT before each):
               executed found -> success with the ticket that was found
@@ -717,9 +721,9 @@ class MT5Client(ClientBase):
                 msg = f"order state unknown: order_send returned None ({error_details}). Not resent; check positions/orders before retrying."
                 logger.error(msg)
                 return False, OrderStateUnknown(msg)
-            elif result.retcode in self._RETCODES_RESEND:
+            elif result.retcode in self._RETCODES_RESEND and result.order == 0:
                 resend = True
-            elif result.retcode in self._RETCODES_NOT_EXECUTED:
+            elif result.retcode in self._RETCODES_NOT_EXECUTED and result.retcode not in self._RETCODES_RESEND:
                 resend = False
             else:
                 # The reply doesn't say whether it was executed. _state_after_failed_send waits before each check.
