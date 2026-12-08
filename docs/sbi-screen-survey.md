@@ -52,11 +52,19 @@ python samples/sbi_full_check.py --env-file <.envのパス> --sell-code <保有�
 python samples/sbi_full_check.py --env-file <.envのパス> --modify
 ```
 
+`--executions` を指定すると、「当日約定一覧」「約定状況」「取引履歴」のリンクを開いて、各画面の構造を保存します
+（`executions_today`、`executions_status`、`executions_history`）。続けて、当日約定一覧と過去30日の取引履歴を
+読み取り（[約定の照会](sbi-executions.md)）、照会後の取引履歴も保存します（`executions_history_shown`）。
+出力は件数と売買の別だけです。
+
+```powershell
+python samples/sbi_full_check.py --env-file <.envのパス> --executions
+```
+
 - 注文の画面を確認するには、その注文が出ている状態で実行します。注文の発注と取消は手動で行います。
 - 出力の要約は、件数、注文の種類と状況、数字を伏せた条件の行、成否と理由です。口座の値は表示しません。
 - 発注準備をした場合は、前後の注文照会を比べて、注文の一覧と各注文の内容（状況・株数・価格・期間・条件の行など）が
   変わっていないことを表示します。比較できない場合や変わった場合は、注文照会の画面を確認してください。
-- 約定の画面は対象外です。
 
 ## 注意
 

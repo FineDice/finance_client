@@ -13,7 +13,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from . import auth, order_forms, order_modify, sbi_enum, utils
+from . import auth, executions, order_forms, order_modify, sbi_enum, utils
 from .mail import gmail
 from .env import load_sbi_env
 from .read_recovery import ReadRecovery, ReadRecoveryError
@@ -918,6 +918,31 @@ class STOCK:
         if not self.open_ordered_position_page():
             raise InquiryError("Could not open the order inquiry")
         return read_orders(self._reading_driver())
+
+    def list_executions(self, start, end) -> list:
+        """Return an Execution for each stock execution from start to end (dates) in the trade history."""
+        # Mutual fund rows are skipped. Raises InquiryError, also for a period without executions (not surveyed).
+        if not self.open_position_page():
+            raise InquiryError("Could not open the holding list, which links to the trade history")
+        return self._read_linked_screen("取引履歴", lambda driver: (executions.query_trade_history(driver, start, end),
+                                                                   executions.read_trade_history(driver))[1])
+
+    def list_today_executions(self) -> list:
+        """Return an Execution for each row of today's executions (国内株式(現物)), or raise InquiryError."""
+        if not self.open_ordered_position_page():
+            raise InquiryError("Could not open the order inquiry, which links to today's executions")
+        return self._read_linked_screen("当日約定一覧", executions.read_today_executions)
+
+    def _read_linked_screen(self, text, read):
+        driver = self._reading_driver()
+        original = driver.current_window_handle
+        window = executions.follow_link(driver, text)
+        try:
+            return read(driver)
+        finally:
+            if window is not None:
+                driver.close()
+                driver.switch_to.window(original)
 
     def place_stop_sell(self, code: str, quantity: int, trigger_price: float, limit_price: float = None, expires_on=None, *,
                         submit=False):

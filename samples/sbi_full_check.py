@@ -1,12 +1,13 @@
 """After one manual login, check the SBI inquiries and dry runs and save the screens. No order is placed or changed."""
 
 # What it presses: the menu links used by the inquiries, the "訂正" link of listed orders (it only opens the
-# input screen), for --sell-code the sell link, and for --sell-code and --modify the link to the confirmation
-# screen. It never presses a button which places, changes or cancels an order. The printed summary holds no
-# account values.
+# input screen), for --sell-code the sell link, for --sell-code and --modify the link to the confirmation
+# screen, and for --executions the links "当日約定一覧", "約定状況" and "取引履歴". It never presses a button
+# which places, changes or cancels an order. The printed summary holds no account values.
 
 import argparse
 from collections import Counter
+import datetime
 import math
 from pathlib import Path
 import re
@@ -78,6 +79,97 @@ def open_modify_screens(driver, reopen, snapshot, timeout=20):
     except exceptions.WebDriverException as error:
         raise InquiryError(f"A modification screen could not be opened: {type(error).__name__}") from None
     return saved
+
+
+# Screens which may show executions: the link text, the saved name and the page which has the link. The trade
+# history is last, so that the browser stays on it for the manual step.
+_EXECUTION_SCREENS = (("当日約定一覧", "executions_today", "orders"), ("約定状況", "executions_status", "orders"),
+                      ("取引履歴", "executions_history", "holdings"))
+
+
+def _shown_text(driver):
+    return driver.find_element(By.TAG_NAME, "body").text
+
+
+def _settle(driver, timeout):
+    """Wait until the page shows text which has stopped changing; some screens fill their tables later."""
+    # A page which keeps changing (for example with moving prices) is accepted after the timeout.
+    previous = []
+
+    def unchanged(browser):
+        if browser.execute_script("return document.readyState") != "complete":
+            return False
+        previous.append(_shown_text(browser))
+        return len(previous) > 1 and previous[-1] != "" and previous[-1] == previous[-2]
+
+    try:
+        WebDriverWait(driver, timeout, poll_frequency=1, ignored_exceptions=(exceptions.StaleElementReferenceException,
+                                                                             exceptions.NoSuchElementException)).until(unchanged)
+    except exceptions.TimeoutException:
+        if not previous or previous[-1] == "":
+            raise InquiryError("The screen opened by the link stayed empty") from None
+
+
+def _open_screen(driver, text, snapshot, name, timeout):
+    """Press the only shown link with this text, save the screen it opens, and close what it opened.
+
+    The screen may be a new page, a new window or a dialog shown over the same page.
+    """
+    # A dialog over the page would cover the links of the next step, so the page is then loaded again by its
+    # address. That only reads the page again: inquiry pages place nothing.
+    links = [link for link in driver.find_elements(By.TAG_NAME, "a") if link.is_displayed() and normalize(link.text) == text]
+    if len(links) != 1:
+        raise InquiryError(f"The screen does not have exactly one shown link: {text}")
+    original, windows, url, before = driver.current_window_handle, driver.window_handles, driver.current_url, _shown_text(driver)
+    links[0].click()
+    overlay = []
+
+    def moved(browser):
+        if len(browser.window_handles) > len(windows) or browser.current_url != url:
+            return True
+        try:
+            links[0].is_enabled()
+        except exceptions.StaleElementReferenceException:
+            return True
+        if _shown_text(browser) != before:  # a dialog or a panel was shown over the same page
+            overlay.append(True)
+            return True
+        return False
+
+    WebDriverWait(driver, timeout, ignored_exceptions=(exceptions.StaleElementReferenceException,)).until(moved)
+    opened = [window for window in driver.window_handles if window not in windows]
+    try:
+        if opened:
+            driver.switch_to.window(opened[0])
+        _settle(driver, timeout)
+        snapshot(name)
+    finally:
+        if opened:
+            for window in opened:
+                driver.switch_to.window(window)
+                driver.close()
+            driver.switch_to.window(original)
+        elif overlay:
+            driver.get(url)
+
+
+def open_execution_screens(driver, reopen, report, snapshot, timeout=20):
+    """Open each screen which may show executions and save it. Returns True if all of them were saved."""
+    # Only the links named in _EXECUTION_SCREENS are pressed. reopen(page) must show the page which has the link.
+    succeeded = True
+    for text, name, page in _EXECUTION_SCREENS:
+        try:
+            if not reopen(page):
+                raise InquiryError("The page which has the link could not be shown")
+            _open_screen(driver, text, snapshot, name, timeout)
+            report(f"{text}の画面の保存: 成功")
+        except InquiryError as error:
+            succeeded = False
+            report(f"{text}の画面の保存: 失敗: {error}")
+        except Exception as error:  # messages from the browser may contain account data
+            succeeded = False
+            report(f"{text}の画面の保存: 失敗: {type(error).__name__}")
+    return succeeded
 
 
 def _attempt(report, label, action):
@@ -200,7 +292,26 @@ def _modifications(stock, orders, report, snapshot, confirmation):
     return succeeded
 
 
-def run(stock, args, report, snapshot, modify, confirmation):
+def _report_executions(report, label, found):
+    report(f"{label}: 成功 {len(found)}件")
+    for side, count in sorted(Counter(item.side for item in found).items()):
+        report(f"  {side}: {count}件")
+
+
+def _read_executions(stock, report, snapshot, days=30):
+    """Read today's executions and the stock executions of the last days. Prints counts only."""
+    today = datetime.date.today()
+    read_today, found = _attempt(report, "当日約定一覧の読取", stock.list_today_executions)
+    if read_today:
+        _report_executions(report, "当日約定一覧の読取", found)
+    read_history, found = _attempt(report, "取引履歴の読取", lambda: stock.list_executions(today - datetime.timedelta(days=days), today))
+    if read_history:
+        _report_executions(report, f"取引履歴の読取（{days}日）", found)
+    saved = _attempt(report, "取引履歴（照会後）の画面の保存", lambda: snapshot("executions_history_shown"))[0]
+    return read_today and read_history and saved
+
+
+def run(stock, args, report, snapshot, modify, confirmation, executions=None):
     """Run every step, continuing after a failure. Returns True if all of them succeeded."""
     read_holdings_ok, holdings = _attempt(report, "保有照会", stock.list_holdings)
     if read_holdings_ok:
@@ -215,6 +326,11 @@ def run(stock, args, report, snapshot, modify, confirmation):
     if opened:
         report("訂正画面の保存: " + (", ".join(names) if names else "なし（表示中の一覧に訂正できる注文がありません）"))
     succeeded &= read_orders_ok & saved & opened
+
+    if args.executions:
+        ran, all_saved = _attempt(report, "約定の画面の保存", executions)
+        read = _read_executions(stock, report, snapshot)
+        succeeded &= ran and bool(all_saved) and read
 
     if args.modify:
         if read_orders_ok:
@@ -249,6 +365,8 @@ def parse(argv=None):
     parser.add_argument("--quantity", type=int, default=100, help="発注準備の株数（既定100）")
     parser.add_argument("--modify", action="store_true",
                         help="一覧の現物売の逆指値とOCOを1件ずつ、確認画面まで訂正を入力して照合します（訂正は確定しません）")
+    parser.add_argument("--executions", action="store_true",
+                        help="当日約定一覧・約定状況・取引履歴の画面を保存し、当日と過去30日の約定を読み取ります（参照のみ）")
     return parser.parse_args(argv)
 
 
@@ -263,11 +381,15 @@ def main():
     try:
         input("開いたChromeで手動でログインし、ログイン後の画面が表示されたらEnter: ")
         driver = getattr(stock.driver, "raw_driver", stock.driver)
-        succeeded = run(stock, args, report=print,
-                        snapshot=lambda name: save(directory, f"{name}_auto", capture(driver)),
-                        modify=lambda: open_modify_screens(driver, stock.open_ordered_position_page,
-                                                           lambda name: save(directory, f"{name}_auto", capture(driver))),
-                        confirmation=lambda *title: read_confirmation(driver, *title))
+
+        def snapshot(name):
+            save(directory, f"{name}_auto", capture(driver))
+
+        pages = {"orders": stock.open_ordered_position_page, "holdings": stock.open_position_page}
+        succeeded = run(stock, args, report=print, snapshot=snapshot,
+                        modify=lambda: open_modify_screens(driver, stock.open_ordered_position_page, snapshot),
+                        confirmation=lambda *title: read_confirmation(driver, *title),
+                        executions=lambda: open_execution_screens(driver, lambda page: pages[page](), print, snapshot))
         print(f"画面の構造の保存先: {directory}")
         input("Enterで終了します。画面の発注・訂正・取消のボタンは押さないでください: ")
     finally:

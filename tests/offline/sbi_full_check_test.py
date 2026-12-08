@@ -29,6 +29,8 @@ def client(orders=None, holdings=None):
     stock = Mock()
     stock.list_holdings.return_value = [holding()] if holdings is None else holdings
     stock.list_orders.return_value = [] if orders is None else orders
+    stock.list_today_executions.return_value = []
+    stock.list_executions.return_value = []
     stock.place_stop_sell.return_value = Mock(rows={})
     stock.place_oco_sell.return_value = Mock(rows={})
     return stock
@@ -249,6 +251,117 @@ class ModifyScreenTests(unittest.TestCase):
         reopen = Mock()
         self.assertEqual(sample.open_modify_screens(self.browser, reopen, Mock(), timeout=1), [])
         reopen.assert_not_called()
+
+
+class ExecutionFlagTests(unittest.TestCase):
+    def run_check(self, arguments, executions):
+        self.output = []
+        return sample.run(client(), sample.parse(arguments), report=self.output.append, snapshot=lambda name: None,
+                          modify=lambda: [], confirmation=lambda: {}, executions=executions)
+
+    def test_the_execution_screens_are_opened_only_on_request(self):
+        executions = Mock(return_value=True)
+        self.assertTrue(self.run_check([], executions))
+        executions.assert_not_called()
+        self.assertTrue(self.run_check(["--executions"], executions))
+        executions.assert_called_once_with()
+
+    def test_executions_are_read_and_only_counted_in_the_output(self):
+        stock = client()
+        found = [Mock(side="現物買", code="9999", price=1234.0), Mock(side="現物売", code="9999", price=1234.0)]
+        stock.list_today_executions.return_value = found[:1]
+        stock.list_executions.return_value = found
+        self.output, snapshots = [], []
+        self.assertTrue(sample.run(stock, sample.parse(["--executions"]), report=self.output.append, snapshot=snapshots.append,
+                                   modify=lambda: [], confirmation=lambda: {}, executions=Mock(return_value=True)))
+        start, end = stock.list_executions.call_args.args
+        self.assertEqual(end - start, sample.datetime.timedelta(days=30))
+        text = "\n".join(self.output)
+        self.assertIn("取引履歴の読取（30日）: 成功 2件", text)
+        self.assertIn("現物売: 1件", text)
+        self.assertNotIn("9999", text)
+        self.assertNotIn("1234", text)
+        self.assertIn("executions_history_shown", snapshots)
+        stock.list_executions.side_effect = sample.InquiryError("empty result")
+        self.assertFalse(sample.run(stock, sample.parse(["--executions"]), report=self.output.append, snapshot=snapshots.append,
+                                    modify=lambda: [], confirmation=lambda: {}, executions=Mock(return_value=True)))
+
+    def test_a_screen_which_was_not_saved_fails_the_check(self):
+        self.assertFalse(self.run_check(["--executions"], Mock(return_value=False)))
+        self.assertFalse(self.run_check(["--executions"], Mock(side_effect=RuntimeError("private-page-content"))))
+        self.assertNotIn("private", "\n".join(self.output))
+
+
+class ExecutionScreenTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        options = webdriver.ChromeOptions()
+        options.add_argument("--headless=new")
+        cls.browser = webdriver.Chrome(options=options)
+        cls.browser.execute_cdp_cmd("Network.enable", {})
+        cls.browser.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["http://*", "https://*"]})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.quit()
+
+    @staticmethod
+    def link(text, screen):
+        return f"<a onclick=\"document.body.innerHTML='<p>{screen}</p>'\">{text}</a>"
+
+    @staticmethod
+    def window_link(text, screen):
+        return f"<a onclick=\"window.open('', '_blank').document.body.innerHTML='<p>{screen}</p>'\">{text}</a>"
+
+    def pages(self, **overrides):
+        hidden = "<div style='display:none'>" + self.link("取引履歴", "hidden") + self.link("当日約定一覧", "hidden") + "</div>"
+        pages = {"orders": hidden + self.link("当日約定一覧", "today") + self.window_link("約定状況", "status") + self.link("取消", "cancel"),
+                 "holdings": hidden + self.link("取引履歴", "history") + self.link("売却", "sell")}
+        pages.update(overrides)
+        return pages
+
+    def open_screens(self, pages, reachable=("orders", "holdings")):
+        self.output, self.saved = [], []
+
+        def reopen(page):
+            if page not in reachable:
+                return False
+            self.browser.get("data:text/html;charset=utf-8," + quote("<meta charset='utf-8'>" + pages[page]))
+            return True
+
+        def snapshot(name):
+            self.saved.append((name, self.browser.find_element("tag name", "body").text))
+
+        return sample.open_execution_screens(self.browser, reopen, self.output.append, snapshot, timeout=4)
+
+    def test_each_execution_screen_is_saved_from_the_page_with_its_link(self):
+        self.assertTrue(self.open_screens(self.pages()))
+        self.assertEqual(self.saved, [("executions_today", "today"), ("executions_status", "status"), ("executions_history", "history")])
+        # The window opened by a link is closed again, and the browser stays on the last screen.
+        self.assertEqual(len(self.browser.window_handles), 1)
+        self.assertEqual(self.browser.find_element("tag name", "body").text, "history")
+
+    def test_a_dialog_over_the_page_is_saved_and_cleared_by_loading_the_page_again(self):
+        dialog = ("<a onclick=\"const d = document.createElement('div'); d.setAttribute('role', 'dialog');"
+                  " d.textContent = 'status dialog'; document.body.appendChild(d)\">約定状況</a>")
+        self.assertTrue(self.open_screens(self.pages(orders=self.link("当日約定一覧", "today") + dialog)))
+        self.assertEqual(self.saved[1][0], "executions_status")
+        self.assertIn("status dialog", self.saved[1][1])
+        self.assertEqual(self.saved[2], ("executions_history", "history"))
+
+    def test_a_missing_or_repeated_link_is_not_pressed(self):
+        pages = self.pages(orders=self.link("当日約定一覧", "first") + self.link("当日約定一覧", "second"))
+        self.assertFalse(self.open_screens(pages))
+        self.assertEqual(self.saved, [("executions_history", "history")])
+        self.assertEqual(sum("失敗" in line for line in self.output), 2)
+
+    def test_a_page_which_cannot_be_shown_is_reported(self):
+        self.assertFalse(self.open_screens(self.pages(), reachable=("holdings",)))
+        self.assertEqual([name for name, _ in self.saved], ["executions_history"])
+
+    def test_a_link_which_shows_nothing_new_is_not_saved(self):
+        self.assertFalse(self.open_screens(self.pages(holdings="<a>取引履歴</a>")))
+        self.assertEqual([name for name, _ in self.saved], ["executions_today", "executions_status"])
 
 
 if __name__ == "__main__":
