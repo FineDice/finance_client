@@ -185,10 +185,8 @@ def read_today_executions(driver):
 
 
 def follow_link(driver, text, timeout=20):
-    """Press the only shown link with this text and wait for the screen it opens.
-
-    Returns the handle of a window it opened, which the caller closes after reading, or None.
-    """
+    """Press the only shown link with this text and wait for the screen it opens."""
+    # Returns the handle of a window it opened, which the caller closes after reading, or None.
     try:
         links = [link for link in driver.find_elements(By.TAG_NAME, "a") if link.is_displayed() and normalize(link.text) == text]
         if len(links) != 1:
@@ -226,44 +224,65 @@ def _choose(select, value, name):
         raise InquiryError(f"The {name} of the period could not be selected")
 
 
-def query_trade_history(driver, start, end, timeout=20):
-    """On the shown trade history form, ask for the executions from start to end (dates), the most rows per page."""
+def _gone(element):
+    """Return a wait condition that holds once the element has left the page."""
+
+    def gone(_):
+        try:
+            element.is_enabled()
+            return False
+        except exceptions.StaleElementReferenceException:
+            return True
+
+    return gone
+
+
+def _check_period(start, end):
     for value in (start, end):
         if isinstance(value, datetime.datetime) or not isinstance(value, datetime.date):
             raise InquiryError("start and end must be dates")
     if start > end:
         raise InquiryError("start must not be after end")
+
+
+def _form_selects(driver):
+    selects = {}
+    for name in _PERIOD_FIELDS + ("max_cnt",):
+        found = [element for element in driver.find_elements(By.NAME, name) if element.is_displayed()]
+        if len(found) != 1 or found[0].tag_name != "select":
+            raise InquiryError("The trade history form is not the surveyed one")
+        selects[name] = Select(found[0])
+    return selects
+
+
+def _choose_most_rows(select):
+    counts = [(int(re.sub(r"\D", "", option.text)), option) for option in select.options if re.search(r"\d", option.text)]
+    if not counts:
+        raise InquiryError("The number of rows per page cannot be chosen")
+    max(counts, key=lambda pair: pair[0])[1].click()
+
+
+def _inquiry_button(driver):
+    buttons = [button for button in driver.find_elements(By.CSS_SELECTOR, "input[type='submit'][name='ACT_search']")
+               if button.is_displayed() and button.get_attribute("value") == "照会"]
+    if len(buttons) != 1:
+        raise InquiryError("The inquiry button of the trade history is not the surveyed one")
+    return buttons[0]
+
+
+def query_trade_history(driver, start, end, timeout=20):
+    """On the shown trade history form, ask for the executions from start to end (dates), the most rows per page."""
+    _check_period(start, end)
     try:
         WebDriverWait(driver, timeout).until(lambda browser: browser.find_elements(By.NAME, "ref_to_dd"))
-        selects = {}
-        for name in _PERIOD_FIELDS + ("max_cnt",):
-            found = [element for element in driver.find_elements(By.NAME, name) if element.is_displayed()]
-            if len(found) != 1 or found[0].tag_name != "select":
-                raise InquiryError("The trade history form is not the surveyed one")
-            selects[name] = Select(found[0])
+        selects = _form_selects(driver)
         for prefix, day in (("ref_from", start), ("ref_to", end)):
             for part, value in (("yyyy", day.year), ("mm", day.month), ("dd", day.day)):
                 _choose(selects[f"{prefix}_{part}"], value, part)
-        counts = [(int(re.sub(r"\D", "", option.text)), option) for option in selects["max_cnt"].options if re.search(r"\d", option.text)]
-        if not counts:
-            raise InquiryError("The number of rows per page cannot be chosen")
-        largest = max(counts, key=lambda pair: pair[0])[1]
-        largest.click()
-        buttons = [button for button in driver.find_elements(By.CSS_SELECTOR, "input[type='submit'][name='ACT_search']")
-                   if button.is_displayed() and button.get_attribute("value") == "照会"]
-        if len(buttons) != 1:
-            raise InquiryError("The inquiry button of the trade history is not the surveyed one")
-        button = buttons[0]
+        _choose_most_rows(selects["max_cnt"])
+        button = _inquiry_button(driver)
         button.click()
-
-        def reloaded(_):
-            try:
-                button.is_enabled()
-                return False
-            except exceptions.StaleElementReferenceException:
-                return True
-
-        WebDriverWait(driver, timeout).until(reloaded)
+        WebDriverWait(driver, timeout).until(_gone(button))
         # Without a table the result may be "no executions", whose message has not been surveyed.
         try:
             WebDriverWait(driver, timeout, ignored_exceptions=(exceptions.StaleElementReferenceException,)).until(

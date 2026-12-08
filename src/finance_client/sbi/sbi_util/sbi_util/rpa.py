@@ -920,10 +920,8 @@ class STOCK:
         return read_orders(self._reading_driver())
 
     def list_executions(self, start, end) -> list:
-        """Return an Execution for each stock execution from start to end (dates) in the trade history.
-
-        Mutual fund rows are skipped. Raises InquiryError, also for a period without executions (not surveyed).
-        """
+        """Return an Execution for each stock execution from start to end (dates) in the trade history."""
+        # Mutual fund rows are skipped. Raises InquiryError, also for a period without executions (not surveyed).
         if not self.open_position_page():
             raise InquiryError("Could not open the holding list, which links to the trade history")
         return self._read_linked_screen("取引履歴", lambda driver: (executions.query_trade_history(driver, start, end),
