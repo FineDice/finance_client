@@ -5,6 +5,7 @@ import random
 import threading
 import traceback
 from time import sleep
+from types import SimpleNamespace
 from typing import List, Union
 
 import MetaTrader5 as mt5
@@ -16,6 +17,7 @@ from finance_client.risk_manager.risk_options.risk_option import RiskOption
 
 from .. import enum
 from .. import frames as Frame
+from ..enum import OrderStateUnknown
 from ..client_base import ClientBase
 from ..position import ClosedResult, Order, ORDER_TYPE, Position, POSITION_SIDE
 
@@ -235,6 +237,123 @@ class MT5Client(ClientBase):
         "Time": "time",
     }
 
+    # Set per instance by __init__. The class default keeps clients created without
+    # __init__ (offline tests) on the behaviour from before magic existed.
+    magic = None
+
+    # Resend guard (see __request_order).
+    _MAX_RESEND = 3
+    # MT5 trade server return codes (MqlTradeResult.retcode) of a failed reply, by what the reply itself
+    # says about execution. Only these are taken as "the server did not execute the request":
+    _RETCODES_NOT_EXECUTED = frozenset(
+        {
+            10004,  # REQUOTE
+            10006,  # REJECT
+            10007,  # CANCEL (request canceled by trader)
+            10013,  # INVALID
+            10014,  # INVALID_VOLUME
+            10015,  # INVALID_PRICE
+            10016,  # INVALID_STOPS
+            10017,  # TRADE_DISABLED
+            10018,  # MARKET_CLOSED
+            10019,  # NO_MONEY
+            10020,  # PRICE_CHANGED
+            10021,  # PRICE_OFF
+            10022,  # INVALID_EXPIRATION
+            10024,  # TOO_MANY_REQUESTS
+            10025,  # NO_CHANGES
+            10026,  # SERVER_DISABLES_AT
+            10027,  # CLIENT_DISABLES_AT
+            10029,  # FROZEN
+            10030,  # INVALID_FILL
+            10032,  # ONLY_REAL
+            10033,  # LIMIT_ORDERS
+            10034,  # LIMIT_VOLUME
+            10035,  # INVALID_ORDER
+            10036,  # POSITION_CLOSED
+            10038,  # INVALID_CLOSE_VOLUME
+            10039,  # CLOSE_ORDER_EXIST
+            10040,  # LIMIT_POSITIONS
+            10041,  # REJECT_CANCEL
+            10042,  # LONG_ONLY
+            10043,  # SHORT_ONLY
+            10044,  # CLOSE_ONLY
+            10045,  # FIFO_CLOSE
+            10046,  # HEDGE_PROHIBITED
+        }
+    )
+    # ...and of those, the ones resent when the request could add exposure: REJECT, and only when the
+    # reply carries no order ticket (result.order == 0), the same condition as master's resend. A REJECT
+    # that carries a ticket (result.order != 0) is not resent: like TIMEOUT 10012, CONNECTION 10031,
+    # ERROR 10011, ORDER_CHANGED 10023, LOCKED 10028, an unknown code, or no reply at all, it may hide
+    # an execution, so the account is checked instead.
+    _RETCODES_RESEND = frozenset({10006})
+    # After such a reply the account is checked to find the execution: wait _RESEND_RECHECK_WAIT before
+    # each of _RESEND_RECHECK_COUNT checks. Not finding it is not proof that it wasn't executed (it can
+    # show up later), so it ends as OrderStateUnknown, never as a resend. Tune both per client
+    # (resend_check_wait / resend_check_count) once the real delay is measured. Defaults: 1 s, 2 checks.
+    _RESEND_RECHECK_WAIT = 1.0
+    _RESEND_RECHECK_COUNT = 2
+    _RESEND_HISTORY_WINDOW = datetime.timedelta(days=1)  # +/- around now; MT5 history times are server wall clock
+    _SEND_EXECUTED, _SEND_UNKNOWN = "executed", "unknown"
+
+    @staticmethod
+    def _validate_magic(magic):
+        if magic is None:
+            return None
+        if isinstance(magic, bool):
+            raise ValueError(f"magic should be int: {magic}")
+        try:
+            value = int(magic)
+        except Exception:
+            raise ValueError(f"magic should be int: {magic}")
+        if value != magic or not (0 < value < 2**64):
+            # 0 is what every manual/unspecified order carries, so it can't identify a client.
+            raise ValueError(f"magic should be an integer in 1..2**64-1: {magic}")
+        return value
+
+    def _request_magic(self, default=0):
+        """Magic to put on an outgoing order: the client's magic if set, else the previous per-call value.
+
+        Without a client magic *default* is returned unchanged, including None (what a limit/stop order
+        called without order_number has always sent).
+        """
+        if self.magic is not None:
+            return self.magic
+        return default
+
+    @staticmethod
+    def _validate_resend_check(wait, count):
+        if wait is not None:
+            if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not (0 <= wait < float("inf")):
+                raise ValueError(f"resend_check_wait should be a number of seconds >= 0: {wait}")
+            wait = float(wait)
+        if count is not None:
+            if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+                raise ValueError(f"resend_check_count should be an int >= 1: {count}")
+        return wait, count
+
+    def _request_comment(self):
+        if self.user_name is not None:
+            return self.user_name
+        if self.magic is not None:
+            # An empty comment marks a manual trade; keep magic clients' orders distinguishable from those.
+            return f"magic_{self.magic}"[:31]
+        return ""
+
+    def _is_own(self, item) -> bool:
+        """Whether an MT5 position/order/deal belongs to this client.
+
+        user_name None and magic None: everything in the account (unchanged).
+        user_name set: comment must equal user_name (unchanged).
+        magic set: magic must also equal this client's magic.
+        """
+        if self.user_name is not None and item.comment != self.user_name:
+            return False
+        if self.magic is not None and getattr(item, "magic", None) != self.magic:
+            return False
+        return True
+
     def login(self, id, password, server):
         return mt5.login(
             id,
@@ -269,6 +388,9 @@ class MT5Client(ClientBase):
         std_processes=None,
         start_index: int = None,
         risk_option: RiskOption = None,
+        magic: int = None,
+        resend_check_wait: float = None,
+        resend_check_count: int = None,
     ):
         """Trade Client for MT5 server
 
@@ -294,7 +416,22 @@ class MT5Client(ClientBase):
             std_processes (list[fprocess.ProcessBase], optional): list of standalization process to apply them when get_ohlc is called. Defaults to None.
             start_index (int, optional): start index for backtest. If None, default index is used. Defaults to None.
             risk_option (RiskOption, optional): risk option to apply when trading. Defaults to None.
+            magic (int, optional): MT5 magic number put on every order this client sends, and used together with
+                user_name to tell this client's positions/orders apart. Defaults to None: orders keep the previous
+                magic (0 for market orders, a per-order number for limit/stop orders) and ownership is decided by
+                comment (user_name) only, exactly as before.
+            resend_check_wait (float, optional): seconds to wait before each account check after a reply that
+                leaves execution unknown (timeout, connection error, ...). Defaults to None (class default, 1.0).
+            resend_check_count (int, optional): how many account checks to make to find such an execution.
+                Defaults to None (class default, 2). The order is never resent after such a reply: if no check
+                finds the execution, the result is OrderStateUnknown (the caller checks the account first).
         """
+        self.magic = self._validate_magic(magic)
+        wait, count = self._validate_resend_check(resend_check_wait, resend_check_count)
+        if wait is not None:
+            self._RESEND_RECHECK_WAIT = wait
+        if count is not None:
+            self._RESEND_RECHECK_COUNT = count
         super().__init__(
             free_margin=free_margin,
             frame=frame,
@@ -474,7 +611,7 @@ class MT5Client(ClientBase):
             "type_time": type_time,
             "type": _type,
             "type_filling": mt5.ORDER_FILLING_IOC,
-            "comment": self.user_name if self.user_name is not None else "",
+            "comment": self._request_comment(),
         }
         if expiration is not None:
             request["expiration"] = expiration
@@ -548,26 +685,233 @@ class MT5Client(ClientBase):
                 request[key] = round(float(request[key]), info.digits)
         return request
 
-    def __request_order(self, request, _retry=0):
-        if _retry == 0:
-            request = self._round_prices(request)
-        result = mt5.order_send(request)
-        retcode = self.__check_trade_result(result)
-        if retcode in [enum.TRADE_DONE, enum.TRADE_PARTIAL_DONE]:
-            return True, result
-        elif retcode == enum.TRADE_CONTEXT_BUSY:
-            if _retry >= 3:
-                error_details = mt5.last_error()[1] if result is None else result.comment
-                logger.error(f"order failed after {_retry} retries: {error_details}")
+    def __request_order(self, request):
+        """Send *request*. A request that could be executed twice is resent only when the reply proves it wasn't executed.
+
+        Requests that add exposure when repeated (opening market orders, placing limit/stop orders,
+        closing a position):
+          - REJECT (_RETCODES_RESEND) with result.order == 0
+                                                       -> resent after 1 s, up to _MAX_RESEND times (master's condition)
+          - other "not executed" replies (_RETCODES_NOT_EXECUTED: invalid stops, no money, requote, ...)
+                                                       -> plain failure, no resend (as before)
+          - REJECT with a ticket (result.order != 0), or any other failed reply (timeout, connection
+            error, request processing error, unknown code)
+                                                       -> never resent. The account is checked (_RESEND_RECHECK_COUNT
+                                                          times, waiting _RESEND_RECHECK_WAIT before each):
+              executed found -> success with the ticket that was found
+              otherwise      -> (False, OrderStateUnknown(...)). Not finding it doesn't prove it wasn't executed.
+          - order_send() returned None (the terminal didn't answer) -> (False, OrderStateUnknown(...)), no resend
+        "Otherwise" includes a terminal that is not connected to the trade server (its lists are stale).
+        Modify/remove/SL-TP requests don't add exposure when repeated and are resent as before
+        (REJECT/TIMEOUT/CONNECTION, up to _MAX_RESEND times).
+        """
+        request = self._round_prices(request)
+        snapshot = self._snapshot_before_send(request)
+        retry = 0
+        while True:
+            result = mt5.order_send(request)
+            retcode = self.__check_trade_result(result)
+            if retcode in [enum.TRADE_DONE, enum.TRADE_PARTIAL_DONE]:
+                return True, result
+            error_details = mt5.last_error()[1] if result is None else result.comment
+            if snapshot is None:
+                # modify/remove/SL-TP: unchanged
+                resend = retcode == enum.TRADE_CONTEXT_BUSY
+            elif result is None:
+                msg = f"order state unknown: order_send returned None ({error_details}). Not resent; check positions/orders before retrying."
+                logger.error(msg)
+                return False, OrderStateUnknown(msg)
+            elif result.retcode in self._RETCODES_RESEND and result.order == 0:
+                resend = True
+            elif result.retcode in self._RETCODES_NOT_EXECUTED and result.retcode not in self._RETCODES_RESEND:
+                resend = False
+            else:
+                # The reply doesn't say whether it was executed. _state_after_failed_send waits before each check.
+                state, found = self._state_after_failed_send(request, snapshot)
+                if state == self._SEND_EXECUTED:
+                    logger.warning(f"order reported '{error_details}' but was executed (ticket {found.order}); not resending.")
+                    return True, found
+                msg = (
+                    f"order state unknown after '{error_details}' (retcode={result.retcode}): {found}. "
+                    "Not resent; check positions/orders before retrying."
+                )
+                logger.error(msg)
+                return False, OrderStateUnknown(msg)
+            if not resend:
+                return False, error_details
+            if retry >= self._MAX_RESEND:
+                logger.error(f"order failed after {retry} retries: {error_details}")
                 return False, error_details
             sleep(1)
-            return self.__request_order(request, _retry + 1)
-        else:
-            if result is None:
-                error_details = mt5.last_error()[1]
-            else:
-                error_details = result.comment
-            return False, error_details
+            retry += 1
+
+    # ---- resend guard -------------------------------------------------------------------
+
+    def _history_window(self):
+        now = datetime.datetime.now(tz=datetime.timezone.utc)
+        return now - self._RESEND_HISTORY_WINDOW, now + self._RESEND_HISTORY_WINDOW
+
+    def _terminal_connected(self) -> bool:
+        """Whether the terminal is connected to the trade server.
+
+        orders_get/history_orders_get/positions_get answer from the terminal's local copy of the account;
+        while it is disconnected, an order the server executed is missing from them. Their answer can't
+        tell "not executed" from "not seen yet" then, so the guard treats it as a failed query.
+        """
+        try:
+            info = mt5.terminal_info()
+        except Exception:
+            logger.exception("terminal_info failed in the resend guard")
+            return False
+        connected = getattr(info, "connected", None) if info is not None else None
+        if not (isinstance(connected, (bool, numpy.bool_)) and bool(connected)):
+            logger.warning(f"terminal is not connected to the trade server (terminal_info().connected={connected!r}); account state can't be trusted")
+            return False
+        return True
+
+    def _orders_for_symbol(self, symbol):
+        """Active + historical orders of *symbol* around now, or None if MT5 couldn't be queried (or isn't connected)."""
+        if not self._terminal_connected():
+            return None
+        try:
+            active = mt5.orders_get(symbol=symbol)
+            history = mt5.history_orders_get(*self._history_window())
+        except Exception:
+            logger.exception("querying orders for the resend guard failed")
+            return None
+        if active is None or history is None:
+            logger.warning(f"querying orders for the resend guard returned None: {mt5.last_error()}")
+            return None
+        return [o for o in list(active) + list(history) if o.symbol == symbol]
+
+    def _position_volume(self, ticket):
+        """Open volume of position *ticket* (0.0 if it is not open), or None if MT5 couldn't be queried (or isn't connected)."""
+        if not self._terminal_connected():
+            return None
+        try:
+            positions = mt5.positions_get(ticket=int(ticket))
+        except Exception:
+            logger.exception("querying the position for the resend guard failed")
+            return None
+        if positions is None:
+            logger.warning(f"querying the position for the resend guard returned None: {mt5.last_error()}")
+            return None
+        return float(sum(float(p.volume) for p in positions))
+
+    def _snapshot_before_send(self, request):
+        """What the account looks like before the first send, for requests a resend could duplicate.
+
+        Returns None for requests that are safe to resend (modify/remove/SL-TP). A snapshot whose
+        values are None (query failed) still lets the first send go out, as before, but makes a
+        later timeout end as "unknown" instead of a blind resend.
+        """
+        action = request.get("action")
+        if action == mt5.TRADE_ACTION_DEAL and request.get("position") is not None:
+            return {"kind": "close", "volume": self._position_volume(request["position"])}
+        if action in (mt5.TRADE_ACTION_DEAL, mt5.TRADE_ACTION_PENDING):
+            orders = self._orders_for_symbol(request.get("symbol"))
+            return {"kind": "open", "tickets": None if orders is None else {o.ticket for o in orders}}
+        return None
+
+    @staticmethod
+    def _close_enough(a, b, rel=1e-9):
+        return abs(float(a) - float(b)) <= rel * max(1.0, abs(float(a)), abs(float(b)))
+
+    @staticmethod
+    def _is_other_position_order(order) -> bool:
+        """Whether *order* acts on a position other than the one it opened itself (e.g. a close/reduce order).
+
+        MT5 gives a position the ticket of the order that opened it, so an opening order has position_id
+        0 (pending/not filled yet) or its own ticket. A close of an existing position has the same
+        symbol, volume and comment as an opposite-side open, so it must not be taken for the new order.
+        """
+        position_id = getattr(order, "position_id", 0) or 0
+        return position_id not in (0, order.ticket)
+
+    @staticmethod
+    def _is_program_order(order) -> bool:
+        """False for an order placed by hand (desktop/mobile/web terminal); True if sent by a program or unknown.
+
+        With user_name None (comment "") and no magic, a request looks exactly like a manual trade; the
+        order's reason (ORDER_REASON_EXPERT for MQL5/Python API orders) is what tells them apart.
+        """
+        reason = getattr(order, "reason", None)
+        if reason is None:
+            return True
+        manual_reasons = (("ORDER_REASON_CLIENT", 0), ("ORDER_REASON_MOBILE", 1), ("ORDER_REASON_WEB", 2))
+        manual = tuple(getattr(mt5, name, default) for name, default in manual_reasons)
+        return reason not in manual
+
+    def _order_matches_request(self, order, request) -> bool:
+        comment = request.get("comment") or ""
+        if order.comment not in (comment, comment[:31]):
+            return False
+        # a request sent with magic None is stored by MT5 with magic 0
+        if order.type != request.get("type") or getattr(order, "magic", None) != (request.get("magic") or 0):
+            return False
+        if self._is_other_position_order(order) or not self._is_program_order(order):
+            # not this request: falls into "other new orders", which makes the state unknown
+            return False
+        if not self._close_enough(order.volume_initial, request.get("volume")):
+            return False
+        if request.get("action") == mt5.TRADE_ACTION_PENDING and not self._close_enough(order.price_open, request.get("price")):
+            return False
+        return True
+
+    def _state_after_failed_send(self, request, snapshot):
+        """(state, detail) after a reply that leaves execution unknown: _SEND_EXECUTED or _SEND_UNKNOWN.
+
+        detail is a result-like object with .order when executed, else the reason it is unknown. There is
+        no "not executed" outcome: an order that is not found yet may still show up, so it is never resent.
+        """
+        if snapshot["kind"] == "close":
+            return self._close_state(request, snapshot)
+        known = snapshot["tickets"]
+        if known is None:
+            return self._SEND_UNKNOWN, "orders could not be queried before sending"
+        for _ in range(self._RESEND_RECHECK_COUNT):
+            sleep(self._RESEND_RECHECK_WAIT)
+            orders = self._orders_for_symbol(request.get("symbol"))
+            if orders is None:
+                return self._SEND_UNKNOWN, "orders could not be queried after the failure"
+            # An order can be listed twice (active list and history) while it changes state.
+            new = list({o.ticket: o for o in orders if o.ticket not in known}.values())
+            # A matching order the broker cancelled/rejected was not executed and can't become so.
+            dead_states = (mt5.ORDER_STATE_CANCELED, mt5.ORDER_STATE_REJECTED)
+            matches, others = [], []
+            for o in new:
+                if self._order_matches_request(o, request):
+                    if o.state not in dead_states:
+                        matches.append(o)
+                else:
+                    others.append(o)
+            if len(matches) == 1:
+                found = matches[0]
+                return self._SEND_EXECUTED, SimpleNamespace(order=found.ticket, retcode=None, comment="executed despite failure reply")
+            if len(matches) > 1:
+                return self._SEND_UNKNOWN, f"{len(matches)} new orders match the request: {[o.ticket for o in matches]}"
+            if others:
+                return self._SEND_UNKNOWN, f"new orders on {request.get('symbol')} that don't match the request: {[o.ticket for o in others]}"
+        return self._SEND_UNKNOWN, f"no executed order found in {self._RESEND_RECHECK_COUNT} checks (it may still show up)"
+
+    def _close_state(self, request, snapshot):
+        before = snapshot["volume"]
+        if before is None:
+            return self._SEND_UNKNOWN, "position could not be queried before sending"
+        requested = float(request.get("volume"))
+        for _ in range(self._RESEND_RECHECK_COUNT):
+            sleep(self._RESEND_RECHECK_WAIT)
+            after = self._position_volume(request["position"])
+            if after is None:
+                return self._SEND_UNKNOWN, "position could not be queried after the failure"
+            if self._close_enough(after, before):
+                continue
+            closed = before - after
+            if self._close_enough(closed, requested) or (after == 0.0 and requested >= before):
+                return self._SEND_EXECUTED, SimpleNamespace(order=0, retcode=None, comment="executed despite failure reply")
+            return self._SEND_UNKNOWN, f"position {request['position']} volume changed {before} -> {after}, requested {requested}"
+        checks = self._RESEND_RECHECK_COUNT
+        return self._SEND_UNKNOWN, f"position {request['position']} volume unchanged in {checks} checks (the close may still show up)"
 
     def __get_attr_from_info(self, symbol, attr: str, retry=1):
         info = mt5.symbol_info(symbol)
@@ -722,6 +1066,7 @@ class MT5Client(ClientBase):
                 dev=20,
                 sl=order_request.sl,
                 tp=order_request.tp,
+                magic=self._request_magic(),
             )
             order_suc, result = self.__request_order(request)
             if order_suc:
@@ -750,7 +1095,9 @@ class MT5Client(ClientBase):
                 dev=20,
                 sl=order_request.sl,
                 tp=order_request.tp,
-                order=order_number,
+                # Without a client magic this stays as before: the per-order number goes in `order`, magic stays 0.
+                magic=self._request_magic(),
+                order=order_number if self.magic is None else None,
                 expiration=expiration,
             )
             order_suc, result = self.__request_order(request)
@@ -780,7 +1127,7 @@ class MT5Client(ClientBase):
                 dev=20,
                 sl=order_request.sl,
                 tp=order_request.tp,
-                magic=order_number,
+                magic=self._request_magic(order_number),
                 expiration=expiration,
             )
             order_suc, result = self.__request_order(request)
@@ -807,9 +1154,13 @@ class MT5Client(ClientBase):
                     price=order_request.price,
                     dev=20,
                     position=order_request.position,
+                    magic=self._request_magic(),
                 )
                 order_suc, order_result = self.__request_order(request=request)
                 if order_suc:
+                    return order_result
+                elif isinstance(order_result, OrderStateUnknown):
+                    # may have been closed: let close_position report it instead of a plain failure
                     return order_result
                 else:
                     return False
@@ -837,6 +1188,7 @@ class MT5Client(ClientBase):
                 dev=20,
                 sl=order_request.sl,
                 tp=order_request.tp,
+                magic=self._request_magic(),
             )
             order_suc, result = self.__request_order(request)
             if order_suc:
@@ -866,7 +1218,7 @@ class MT5Client(ClientBase):
                 dev=20,
                 sl=order_request.sl,
                 tp=order_request.tp,
-                magic=order_number,
+                magic=self._request_magic(order_number),
                 expiration=expiration,
             )
             order_suc, result = self.__request_order(request)
@@ -897,7 +1249,7 @@ class MT5Client(ClientBase):
                 dev=20,
                 sl=order_request.sl,
                 tp=order_request.tp,
-                magic=order_number,
+                magic=self._request_magic(order_number),
                 expiration=expiration,
             )
             order_suc, result = self.__request_order(request)
@@ -923,9 +1275,13 @@ class MT5Client(ClientBase):
                     price=order_request.price,
                     dev=20,
                     position=order_request.position,
+                    magic=self._request_magic(),
                 )
                 order_suc, result = self.__request_order(request=request)
                 if order_suc:
+                    return result
+                elif isinstance(result, OrderStateUnknown):
+                    # may have been closed: let close_position report it instead of a plain failure
                     return result
                 else:
                     return False
@@ -1231,7 +1587,7 @@ class MT5Client(ClientBase):
         except Exception:
             logger.exception("get_recent_closed_trades: history_deals_get failed")
             return []
-        owned = {d.position_id for d in deals if self.user_name is None or d.comment == self.user_name}
+        owned = {d.position_id for d in deals if self._is_own(d)}
         entries = {d.position_id: d for d in deals if d.entry == 0 and d.position_id in owned}
         offsets = {}
         result = []
@@ -1269,9 +1625,8 @@ class MT5Client(ClientBase):
                 return super().get_orders()
             living_orders = []
             for m_order in mt5_orders:
-                if self.user_name is not None:
-                    if self.user_name != m_order.comment:
-                        continue
+                if not self._is_own(m_order):
+                    continue
                 ticket_id = str(m_order.ticket)
                 if ticket_id in self._open_orders:
                     living_orders.append(self._open_orders[ticket_id])
@@ -1347,7 +1702,7 @@ class MT5Client(ClientBase):
     def _own_live_positions(self):
         return [
             p for p in (mt5.positions_get() or [])
-            if self.user_name is None or p.comment == self.user_name
+            if self._is_own(p)
         ]
 
     def get_equity(self) -> float:
@@ -1375,6 +1730,24 @@ class MT5Client(ClientBase):
             return super().get_balance()
         return min(self._budget_cap, float(account.balance))
 
+    def _orders_filled_into(self, m_position) -> list:
+        """Ids of cached limit/stop orders (self._open_orders) that turned into *m_position*.
+
+        MT5 gives a position the ticket of the order that opened it as `identifier`, and the
+        position keeps the order's magic. The per-order magic only identifies an order when the
+        client has no magic of its own (with a client magic every order carries the same value).
+        """
+        identifier = getattr(m_position, "identifier", None)
+        filled = []
+        for order in self._open_orders.values():
+            if order.symbol != m_position.symbol:
+                continue
+            if identifier is not None and str(identifier) == str(order.id):
+                filled.append(order.id)
+            elif self.magic is None and order.magic_number and order.magic_number == m_position.magic:
+                filled.append(order.id)
+        return filled
+
     def get_positions(self, symbols: Union[str, List[str]] = None):
         if self.__ignore_order:
             return super().get_positions(symbols=symbols)
@@ -1391,14 +1764,11 @@ class MT5Client(ClientBase):
                 if isinstance(symbols, str):
                     symbols = [symbols]
             for m_position in mt5_positions:
-                if self.user_name is not None:
-                    if self.user_name != m_position.comment:
-                        continue
+                if not self._is_own(m_position):
+                    continue
                 if symbols is not None and m_position.symbol not in symbols:
                     continue
-                for order in self._open_orders:
-                    if order == m_position.magic and order.symbol == m_position.symbol:
-                        positions_by_order.append(order.id)
+                positions_by_order.extend(self._orders_filled_into(m_position))
                 position_side = 1 if mt5.POSITION_TYPE_BUY == m_position.type else -1
                 symbol = m_position.symbol
                 position_price = m_position.price_open
@@ -1426,8 +1796,8 @@ class MT5Client(ClientBase):
             t = threading.Thread(target=self._update_client_positions, args=(positions,), daemon=True)
             t.start()
             if len(positions_by_order) > 0:
-                for order_id in positions_by_order:
-                    self._open_orders.pop(order_id)
+                for order_id in set(positions_by_order):
+                    self._open_orders.pop(order_id, None)
             return positions
 
     def update_position(self, position: Union[int, Position], tp: float = None, sl: float = None):

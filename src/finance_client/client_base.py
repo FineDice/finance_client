@@ -16,6 +16,7 @@ from finance_client.risk_manager import RiskManager, RiskOption
 from . import account, db
 from . import frames as Frame
 from . import graph
+from .enum import OrderStateUnknown
 from .position import ORDER_TYPE, POSITION_SIDE, ClosedResult, Order, Position
 
 try:
@@ -590,8 +591,8 @@ class ClientBase(metaclass=ABCMeta):
                 logger.debug(f"order close with current ask rate {price}")
             logger.debug(f"close long position is ordered for {position}")
             result = self._sell_to_close(position.symbol, price, volume, option_info=position.option, result=position.result)
-            if result is False:
-                default_closed_result.msg = "Failed to close position"
+            if result is False or isinstance(result, OrderStateUnknown):
+                default_closed_result.msg = result if isinstance(result, OrderStateUnknown) else "Failed to close position"
                 return default_closed_result
             position_plot = -2
         elif position.position_side == POSITION_SIDE.short:
@@ -601,8 +602,8 @@ class ClientBase(metaclass=ABCMeta):
                 logger.debug(f"order close with current bid rate {price}")
             logger.debug(f"close short position is ordered for {position}")
             result = self._buy_to_close(position.symbol, price, volume, option_info=position.option, result=position.result)
-            if result is False:
-                default_closed_result.msg = "Failed to close position"
+            if result is False or isinstance(result, OrderStateUnknown):
+                default_closed_result.msg = result if isinstance(result, OrderStateUnknown) else "Failed to close position"
                 return default_closed_result
             position_plot = -1
         else:
