@@ -1,6 +1,6 @@
 [submodule "finance_client/sbi/sbi_util"]
 	path = finance_client/sbi/sbi_util
-	url = https://github.com/Naradice/sbi_util.git
+	url = https://github.com/FineDice/sbi_util.git
 [submodule "finance_client/fprocess"]
 	path = finance_client/fprocess
-	url = https://github.com/Naradice/finance_process.git
+	url = https://github.com/FineDice/finance_process.git
